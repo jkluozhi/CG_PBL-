@@ -1,0 +1,778 @@
+// 迷你三维展厅：同机位 CPU 光线追踪（C++17）
+// 阅读顺序：先看文件末尾的 startGI，再按编号回看对应函数。
+// 接入：在主程序的一个 .cpp 中包含本文件，或将接口声明移入公共头文件。
+// 独立演示：在 VS 的 x64 Native Tools 命令提示符中运行
+// cl /nologo /std:c++17 /utf-8 /EHsc /O2 /DGI_DEMO GI.cpp
+// GI.exe 打开对照窗口，GI.exe --no-window 仅运行自测并输出文件。
+// 不定义 GI_DEMO 时没有 main，不会抢占小组程序入口。所有计算均在 CPU 上完成。
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace gi {
+
+constexpr double PI = 3.14159265358979323846;
+constexpr double INF = std::numeric_limits<double>::infinity();
+
+struct Vec2 { double u = 0, v = 0; };
+struct Vec3 { double x = 0, y = 0, z = 0; };
+
+Vec3 operator+(Vec3 a, Vec3 b) { return {a.x+b.x, a.y+b.y, a.z+b.z}; }
+Vec3 operator-(Vec3 a, Vec3 b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
+Vec3 operator-(Vec3 v) { return {-v.x,-v.y,-v.z}; }
+Vec3 operator*(Vec3 a, double k) { return {a.x*k,a.y*k,a.z*k}; }
+// 颜色逐通道相乘，方向向量的点积单独用 dot。
+Vec3 operator*(Vec3 a, Vec3 b) { return {a.x*b.x,a.y*b.y,a.z*b.z}; }
+double dot(Vec3 a, Vec3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x};
+}
+Vec3 unit(Vec3 v) {
+    double len = std::sqrt(dot(v,v));
+    return len > 1e-12 ? v*(1/len) : Vec3{};
+}
+double axisValue(Vec3 v, int axis) { return axis==0 ? v.x : axis==1 ? v.y : v.z; }
+
+// 0. 按键时的输入快照。数组按值持有，组员若使用裸指针，应在采集时复制。
+// 相机：右手系，朝相机局部 -Z 看。d 是负的平面坐标，近远距离是正值。
+struct CameraState {
+    Vec3 eye{0,1,10}, center{0,0,0}, up{0,1,0};
+    bool perspective = true;
+    double d = -2, winX = 4, winY = 3;  // 投影平面的半宽、半高
+    double nearDist = 2, farDist = 1000;
+    int width = 800, height = 600;      // 当前画布大小
+    // 左上角为原点。宽高均为 0 时，自动等比居中，保留窗口留白。
+    int viewportX = 0, viewportY = 0, viewportW = 0, viewportH = 0;
+};
+
+struct Mesh {
+    int objectID = -1, materialID = -1;
+    std::vector<Vec3> vertices;    // 已完成模型变换的世界坐标
+    std::vector<int> faces;        // 每三个下标组成一个三角形，编号从 0 开始
+    std::vector<Vec3> normals;     // 世界空间单位法线，按顶点存储，缺省用几何法线
+    std::vector<Vec2> texCoords;   // 每个面角一份 UV，与 faces 等长，允许为空
+};
+struct Scene { std::vector<Mesh> objects; };
+struct Texture {
+    int width = 0, height = 0;
+    std::vector<unsigned char> pixels;  // RGB8，从上到下逐行排列，由组员提供解码结果
+    bool sRGB = true;
+};
+struct Material {
+    Vec3 baseColor{1,1,1};  // 纯色材质采用线性 RGB
+    double ka = 0, kd = 0.7, ks = 0.1, shininess = 32;
+    Texture texture;
+    bool textureEnabled = false;
+};
+struct LightState {
+    Vec3 position{3,3,4}, color{1,1,1};
+    double intensity = 1;
+    double kc = 1, kl = 0, kq = 0;  // 默认不衰减，与课程实验一致
+};
+struct RayTraceConfig {
+    int width = 320;  // 输出高度按原画布比例推算，800×600 对应 320×240
+    int samples = 32, maxBounces = 1;
+    std::uint32_t seed = 12345;
+    double epsilon = 0.0001;
+    bool enableGI = true;
+    Vec3 background{0.45,0.62,0.74}; // 仅用于主射线未命中时的显示
+    int probeX = -1, probeY = -1;    // 观察像素 P，默认画面中心
+    int rightWallID = -1;            // 实验三填入绿墙物体编号，记录经过右墙的路径
+    std::string prefix = "GI";       // 每次输出使用此前缀，改色前后请用不同前缀
+};
+struct FrameSnapshot {
+    CameraState camera;
+    Scene scene;
+    LightState light;
+    std::map<int,Material> materials; // 用材质编号查找，不要求编号连续
+    RayTraceConfig config;
+};
+
+struct Ray { Vec3 origin, direction; };
+struct HitRecord {
+    int mesh = -1, face = -1;   // mesh 是数组下标，输出日志时再转为 objectID
+    double t = INF, u = 0, v = 0;
+};
+
+// 1. BVH 建树。只重新排列三角形引用，原始面号和面角 UV 保持不变。
+struct FaceRef { int mesh, face; Vec3 center; };
+struct Box {
+    Vec3 lo{INF,INF,INF}, hi{-INF,-INF,-INF};
+    void expand(Vec3 p) {
+        lo = {std::min(lo.x,p.x),std::min(lo.y,p.y),std::min(lo.z,p.z)};
+        hi = {std::max(hi.x,p.x),std::max(hi.y,p.y),std::max(hi.z,p.z)};
+    }
+    // 每个轴限定一段 t 区间。三段与射线有效范围没有交集时可以跳过整棵子树。
+    bool intersects(const Ray& ray, double nearT, double farT) const {
+        for (int k=0; k<3; ++k) {
+            double o = axisValue(ray.origin,k), d = axisValue(ray.direction,k);
+            double a = axisValue(lo,k), b = axisValue(hi,k);
+            if (std::abs(d)<1e-14) {
+                if (o<a || o>b) return false;
+                continue;
+            }
+            double t0 = (a-o)/d, t1 = (b-o)/d;
+            if (t0>t1) std::swap(t0,t1);
+            nearT = std::max(nearT,t0);
+            farT = std::min(farT,t1);
+            if (nearT>farT) return false;
+        }
+        return true;
+    }
+};
+struct Node {
+    Box box;
+    int first = 0, count = 0, left = -1, right = -1;
+};
+
+class BVH {
+    const Scene& scene;
+    std::vector<FaceRef> refs;
+    std::vector<Node> nodes;
+
+    int buildNode(int first, int end) {
+        Node node;
+        for (int i=first; i<end; ++i) {
+            const FaceRef& f = refs[i];
+            const Mesh& m = scene.objects[f.mesh];
+            for (int k=0; k<3; ++k)
+                node.box.expand(m.vertices[m.faces[3*f.face+k]]);
+        }
+        int id = int(nodes.size());
+        nodes.emplace_back();  // 先保留编号。递归可能使 vector 重新分配内存。
+        if (end-first<=6) {
+            node.first = first;
+            node.count = end-first;
+        } else {
+            Vec3 size = node.box.hi-node.box.lo;
+            int axis = size.x>size.y ? 0 : 1;
+            if (size.z>axisValue(size,axis)) axis = 2;
+            int mid = first+(end-first)/2;
+            std::nth_element(refs.begin()+first,refs.begin()+mid,refs.begin()+end,
+                [axis](const FaceRef& a,const FaceRef& b) {
+                    return axisValue(a.center,axis)<axisValue(b.center,axis);
+                });
+            node.left = buildNode(first,mid);
+            node.right = buildNode(mid,end);
+        }
+        nodes[id] = node;
+        return id;
+    }
+
+    // 4. Möller–Trumbore 求交：解 O+tD = A+u(B-A)+v(C-A)。
+    // u、v 是 B、C 的重心权重，和贴图坐标不是同一个量。
+    bool intersectTriangle(const FaceRef& f, const Ray& ray, double tMin, HitRecord& hit) const {
+        const Mesh& m = scene.objects[f.mesh];
+        const int* idx = m.faces.data()+3*f.face;
+        Vec3 A = m.vertices[idx[0]];
+        Vec3 e1 = m.vertices[idx[1]]-A, e2 = m.vertices[idx[2]]-A;
+        Vec3 p = cross(ray.direction,e2);
+        double det = dot(e1,p);
+        if (std::abs(det)<1e-12) return false;
+        Vec3 s = ray.origin-A;
+        double u = dot(s,p)/det;
+        if (u<0 || u>1) return false;
+        Vec3 q = cross(s,e1);
+        double v = dot(ray.direction,q)/det;
+        if (v<0 || u+v>1) return false;
+        double t = dot(e2,q)/det;
+        if (t<tMin || t>=hit.t) return false;
+        hit = {f.mesh,f.face,t,u,v};
+        return true;
+    }
+
+    bool traverse(int id, const Ray& ray, double tMin, HitRecord& hit, bool any) const {
+        const Node& n = nodes[id];
+        if (!n.box.intersects(ray,tMin,hit.t)) return false;
+        if (n.count==0) {
+            bool left = traverse(n.left,ray,tMin,hit,any);
+            if (any && left) return true;
+            bool right = traverse(n.right,ray,tMin,hit,any);
+            return left || right;
+        }
+        bool found = false;
+        for (int i=n.first; i<n.first+n.count; ++i) {
+            if (!intersectTriangle(refs[i],ray,tMin,hit)) continue;
+            if (any) return true;
+            found = true;
+        }
+        return found;
+    }
+
+public:
+    explicit BVH(const Scene& s) : scene(s) {
+        for (int i=0; i<int(scene.objects.size()); ++i) {
+            const Mesh& m = scene.objects[i];
+            if (m.faces.size()%3 || (!m.normals.empty() && m.normals.size()!=m.vertices.size()) ||
+                (!m.texCoords.empty() && m.texCoords.size()!=m.faces.size()))
+                throw std::invalid_argument("Invalid triangle/normal/UV counts");
+            for (int index : m.faces)
+                if (index<0 || index>=int(m.vertices.size()))
+                    throw std::invalid_argument("Invalid vertex index");
+            for (int f=0; f<int(m.faces.size()/3); ++f) {
+                const int* idx = m.faces.data()+3*f;
+                Vec3 center = (m.vertices[idx[0]]+m.vertices[idx[1]]+m.vertices[idx[2]])*(1.0/3);
+                refs.push_back({i,f,center});
+            }
+        }
+        if (!refs.empty()) buildNode(0,int(refs.size()));
+    }
+
+    // 主射线、回弹射线找最近交点。阴影射线只关心灯前是否存在任意遮挡。
+    bool intersect(const Ray& ray, double tMin, double tMax, HitRecord& hit, bool any=false) const {
+        hit = {};
+        hit.t = tMax;
+        return !nodes.empty() && tMin<tMax && traverse(0,ray,tMin,hit,any);
+    }
+};
+
+// 2、3. 每帧只建立一次相机坐标系。像素 (0,0) 在左上角，经过像素中心采样。
+struct PrimaryRay { Ray ray; double tMin, tMax; };
+struct Camera {
+    CameraState c;
+    Vec3 forward, right, up;
+    int width, height;
+    double x0, y0, vw, vh;
+
+    Camera(const CameraState& state, int outputWidth) : c(state), width(outputWidth) {
+        if (width<=0 || c.width<=0 || c.height<=0 || c.winX<=0 || c.winY<=0 ||
+            c.nearDist<=0 || c.farDist<=c.nearDist || (c.perspective && c.d>=0))
+            throw std::invalid_argument("Invalid camera parameters");
+        height = std::max(1,int(std::round(double(width)*c.height/c.width)));
+        forward = unit(c.center-c.eye);
+        right = unit(cross(forward,c.up));
+        up = cross(right,forward);
+        if (dot(right,right)<0.5) throw std::invalid_argument("Degenerate camera basis");
+
+        if (c.viewportW==0 && c.viewportH==0) {
+            double scale = std::min(width/(2*c.winX),height/(2*c.winY));
+            vw = 2*c.winX*scale; vh = 2*c.winY*scale;
+            x0 = (width-vw)/2; y0 = (height-vh)/2;
+        } else {
+            if (c.viewportW<=0 || c.viewportH<=0) throw std::invalid_argument("Invalid viewport");
+            double sx = double(width)/c.width, sy = double(height)/c.height;
+            x0 = c.viewportX*sx; y0 = c.viewportY*sy;
+            vw = c.viewportW*sx; vh = c.viewportH*sy;
+        }
+    }
+
+    bool generatePrimaryRay(int x, int y, PrimaryRay& primary) const {
+        double u = (x+0.5-x0)/vw, v = (y+0.5-y0)/vh;
+        if (u<0 || u>=1 || v<0 || v>=1) return false; // 视口外留白
+        Vec3 offset = right*((2*u-1)*c.winX) + up*((1-2*v)*c.winY);
+        if (c.perspective) primary.ray = {c.eye,unit(forward*(-c.d)+offset)};
+        else primary.ray = {c.eye+offset,forward};
+        // 裁剪面距离沿相机前方度量。斜射线实际走过的长度要除以夹角余弦。
+        double cosine = dot(forward,primary.ray.direction);
+        if (cosine<=0) return false;
+        primary.tMin = c.nearDist/cosine;
+        primary.tMax = c.farDist/cosine;
+        return true;
+    }
+};
+
+// 4.1 表面属性。sRGB 纹理先解码再插值，所有光照和日志保留线性 RGB。
+double decode(double x) {
+    return x<=0.04045 ? x/12.92 : std::pow((x+0.055)/1.055,2.4);
+}
+Vec3 textureSample(const Texture& tex, Vec2 uv) {
+    // OBJ 的 V 向上，图片行号向下。重复寻址，减 0.5 对齐纹素中心。
+    double u = uv.u-std::floor(uv.u), v = 1-uv.v;
+    v -= std::floor(v);
+    double x = u*tex.width-0.5, y = v*tex.height-0.5;
+    int x0 = int(std::floor(x)), y0 = int(std::floor(y));
+    double tx = x-x0, ty = y-y0;
+    auto read = [&](int i,int j) {
+        i = (i+tex.width)%tex.width;
+        j = (j+tex.height)%tex.height;
+        const auto* p = tex.pixels.data()+3*(size_t(j)*tex.width+i);
+        Vec3 c{p[0]/255.0,p[1]/255.0,p[2]/255.0};
+        return tex.sRGB ? Vec3{decode(c.x),decode(c.y),decode(c.z)} : c;
+    };
+    Vec3 top = read(x0,y0)*(1-tx)+read(x0+1,y0)*tx;
+    Vec3 bottom = read(x0,y0+1)*(1-tx)+read(x0+1,y0+1)*tx;
+    return top*(1-ty)+bottom*ty;
+}
+
+struct SurfacePoint {
+    Vec3 position, normal, geometricNormal, albedo;
+    Vec2 uv;
+    const Material* material;
+    int objectID;
+};
+
+SurfacePoint surfaceAt(const FrameSnapshot& frame, const Ray& ray, const HitRecord& hit) {
+    const Mesh& m = frame.scene.objects[hit.mesh];
+    const Material& mat = frame.materials.at(m.materialID);
+    const int* idx = m.faces.data()+3*hit.face;
+    double a = 1-hit.u-hit.v, b = hit.u, c = hit.v;
+    SurfacePoint p{};
+    p.material = &mat;
+    p.objectID = m.objectID;
+    p.position = ray.origin+ray.direction*hit.t;
+    Vec3 A = m.vertices[idx[0]];
+    p.geometricNormal = unit(cross(m.vertices[idx[1]]-A,m.vertices[idx[2]]-A));
+    // 展厅墙面按双面处理，法线朝向射线来的一侧。几何法线专用于偏移射线起点。
+    if (dot(p.geometricNormal,ray.direction)>0) p.geometricNormal = -p.geometricNormal;
+    p.normal = p.geometricNormal;
+    if (!m.normals.empty()) {
+        Vec3 n = unit(m.normals[idx[0]]*a+m.normals[idx[1]]*b+m.normals[idx[2]]*c);
+        if (dot(n,p.geometricNormal)<0) n = -n;
+        if (dot(n,ray.direction)<0) p.normal = n;
+    }
+    p.albedo = mat.baseColor;
+    if (!m.texCoords.empty()) {
+        // UV 用面角编号。即使几何顶点共用，接缝两边也可以有不同 UV。
+        const Vec2* t = m.texCoords.data()+3*hit.face;
+        p.uv = {a*t[0].u+b*t[1].u+c*t[2].u, a*t[0].v+b*t[1].v+c*t[2].v};
+        if (mat.textureEnabled && !mat.texture.pixels.empty())
+            p.albedo = textureSample(mat.texture,p.uv);
+    }
+    return p;
+}
+
+// 5. 直接光。只在表面朝向灯光、且 P 到灯的线段没有被挡住时计算。
+struct DirectLight { Vec3 diffuse, specular; bool visible = false; };
+
+bool shadowTest(const BVH& bvh, const SurfacePoint& p, Vec3 light, double eps) {
+    Vec3 origin = p.position+p.geometricNormal*eps;
+    Vec3 toLight = light-origin;
+    HitRecord blocker;
+    return bvh.intersect({origin,unit(toLight)},eps,std::sqrt(dot(toLight,toLight)),blocker,true);
+}
+
+DirectLight computeDirect(const FrameSnapshot& frame, const BVH& bvh,
+                          const SurfacePoint& p, Vec3 viewDir, bool includeSpecular) {
+    const LightState& light = frame.light;
+    const Material& m = *p.material;
+    Vec3 toLight = light.position-p.position;
+    double r = std::sqrt(dot(toLight,toLight));
+    if (r<=frame.config.epsilon) return {};
+    Vec3 L = toLight*(1/r);
+    double cosine = dot(p.normal,L);
+    if (cosine<=0 || dot(p.geometricNormal,L)<=0 ||
+        shadowTest(bvh,p,light.position,frame.config.epsilon)) return {};
+
+    double attenuation = light.kc+light.kl*r+light.kq*r*r;
+    Vec3 incident = light.color*(light.intensity/attenuation);
+    DirectLight result{};
+    result.visible = true;
+    // 课程 Lambert 模型：漫反射 = 材质色 × 光色 × kd × max(N·L,0)。
+    result.diffuse = p.albedo*incident*(m.kd*cosine);
+    if (includeSpecular && m.ks>0) {
+        Vec3 R = p.normal*(2*cosine)-L;
+        double rv = std::max(0.0,dot(R,viewDir));
+        if (rv>0) result.specular = incident*(m.ks*std::pow(rv,m.shininess));
+    }
+    return result;
+}
+
+// 6. 一次漫反射回弹。固定像素和 seed 后，改墙色不会改变采样方向。
+// Halton 序列给出 [0,1) 上的低差异样本。给不同像素加不同偏移以避免重复条纹。
+double halton(std::uint32_t i, unsigned base) {
+    double value = 0, scale = 1;
+    while (i) { scale /= base; value += (i%base)*scale; i /= base; }
+    return value;
+}
+Vec3 sampleHemisphere(Vec3 N, int sample, std::uint32_t seed) {
+    double u = std::fmod(halton(sample+1,2)+halton(seed,5),1.0);
+    double v = std::fmod(halton(sample+1,3)+halton(seed,7),1.0);
+    double radius = std::sqrt(u), angle = 2*PI*v;
+    Vec3 axis = std::abs(N.x)<0.9 ? Vec3{1,0,0} : Vec3{0,1,0};
+    Vec3 T = unit(cross(axis,N)), B = cross(N,T);
+    return T*(radius*std::cos(angle))+B*(radius*std::sin(angle))+N*std::sqrt(1-u);
+}
+
+struct BounceLog {
+    int sample = -1, objectID = -1, face = -1;
+    Vec3 direction, Q, incoming;
+    double t = 0;
+};
+Vec3 computeIndirect(const FrameSnapshot& frame, const BVH& bvh, const SurfacePoint& p,
+                     std::uint32_t pixelIndex, BounceLog* log) {
+    const auto& cfg = frame.config;
+    if (!cfg.enableGI || cfg.maxBounces==0 || p.material->kd==0) return {};
+    Vec3 sum{};
+    Vec3 origin = p.position+p.geometricNormal*cfg.epsilon;
+    for (int s=0; s<cfg.samples; ++s) {
+        Vec3 D = sampleHemisphere(p.normal,s,cfg.seed+pixelIndex);
+        if (dot(D,p.geometricNormal)<=0) continue;
+        Ray bounce{origin,D};
+        HitRecord hit;
+        if (!bvh.intersect(bounce,cfg.epsilon,INF,hit)) continue;
+        SurfacePoint q = surfaceAt(frame,bounce,hit);
+        // 在 Q 处只计算灯的直接漫反射，不继续递归。光路为 L → Q → P → E。
+        DirectLight lightQ = computeDirect(frame,bvh,q,-D,false);
+        sum = sum+lightQ.diffuse;
+        if (log && log->sample<0 && lightQ.visible &&
+            (cfg.rightWallID<0 || q.objectID==cfg.rightWallID))
+            *log = {s,q.objectID,hit.face,D,q.position,lightQ.diffuse,hit.t};
+    }
+    // 余弦采样 pdf=cosθ/π，抵消 Lambert 积分中的 cosθ/π。
+    // 未命中或被挡住的样本也计入分母，避免暗处被错误提亮。
+    return p.albedo*sum*(p.material->kd/cfg.samples);
+}
+
+// 7、8. 图像保留线性浮点数，写入 BMP 时才截断并转为 sRGB。
+struct Result {
+    int width = 0, height = 0;
+    std::vector<Vec3> direct, combined;
+    int x = 0, y = 0, objectID = -1, face = -1;
+    Vec3 P{}, normal{}, indirect{};
+    BounceLog path;
+};
+unsigned char displayByte(double v) {
+    v = std::clamp(v,0.0,1.0);
+    double s = v<=0.0031308 ? 12.92*v : 1.055*std::pow(v,1.0/2.4)-0.055;
+    return static_cast<unsigned char>(255*s+0.5);
+}
+void saveBMP(const std::string& path, int w, int h, const std::vector<Vec3>& image) {
+    std::ofstream out(path,std::ios::binary);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    auto write = [&](std::uint32_t v,int bytes) {
+        for (int i=0;i<bytes;++i) out.put(char((v>>(8*i))&255));
+    };
+    // 24 位 BMP，像素按 BGR 存储，行补齐到四字节，底行先写。
+    unsigned stride = (3u*w+3u)&~3u;
+    out.write("BM",2);
+    write(54+stride*h,4); write(0,4); write(54,4);
+    write(40,4); write(w,4); write(h,4); write(1,2); write(24,2);
+    write(0,4); write(stride*h,4);
+    for (int i=0;i<4;++i) write(0,4);
+    for (int y=h-1;y>=0;--y) {
+        for (int x=0;x<w;++x) {
+            Vec3 c = image[size_t(y)*w+x];
+            out.put(displayByte(c.z)); out.put(displayByte(c.y)); out.put(displayByte(c.x));
+        }
+        write(0,stride-3*w);
+    }
+    out.close();
+}
+
+std::ostream& operator<<(std::ostream& out,Vec3 v) {
+    return out << '(' << v.x << ", " << v.y << ", " << v.z << ')';
+}
+
+void saveResults(const FrameSnapshot& frame,const Result& result) {
+    const auto& cfg = frame.config;
+    saveBMP(cfg.prefix+"_direct.bmp",result.width,result.height,result.direct);
+    saveBMP(cfg.prefix+"_combined.bmp",result.width,result.height,result.combined);
+    std::ofstream log(cfg.prefix+"_P.txt");
+    log.exceptions(std::ios::badbit | std::ios::failbit);
+    log << std::setprecision(12) << "eye=" << frame.camera.eye << " center=" << frame.camera.center
+        << " light=" << frame.light.position << " seed=" << cfg.seed << " samples=" << cfg.samples
+        << " GI=" << (cfg.enableGI && cfg.maxBounces==1) << '\n'
+        << "pixel=(" << result.x << ", " << result.y << ") object=" << result.objectID
+        << " face=" << result.face << '\n';
+    if (result.face<0) { log << "No surface at probe pixel.\n"; return; }
+    size_t i = size_t(result.y)*result.width+result.x;
+    log << "P=" << result.P << " N=" << result.normal << '\n'
+        << "direct_linear=" << result.direct[i] << '\n'
+        << "indirect_linear=" << result.indirect << '\n'
+        << "combined_linear=" << result.combined[i] << '\n';
+    const auto& q = result.path;
+    if (q.sample>=0)
+        log << "sample=" << q.sample << " direction=" << q.direction << " t=" << q.t
+            << " object=" << q.objectID << " face=" << q.face << " Q=" << q.Q
+            << " incoming_linear=" << q.incoming << '\n';
+    else log << "No matching lit bounce recorded.\n";
+    log.close();
+}
+
+// 主入口：在同一组交点上同时生成关闭、开启回弹的图，保证机位和直接光完全一致。
+Result startGI(const FrameSnapshot& frame) {
+    const auto& cfg = frame.config;
+    const auto& l = frame.light;
+    if (cfg.epsilon<=0 || cfg.maxBounces<0 || cfg.maxBounces>1 ||
+        (cfg.enableGI && cfg.maxBounces && cfg.samples<=0))
+        throw std::invalid_argument("Only zero or one bounce supported; check samples/epsilon");
+    if (l.intensity<0 || l.kc<0 || l.kl<0 || l.kq<0 || l.kc+l.kl+l.kq<=0)
+        throw std::invalid_argument("Invalid light attenuation");
+    for (const Mesh& m : frame.scene.objects) {
+        const auto& mat = frame.materials.at(m.materialID);
+        const auto& t = mat.texture;
+        if (mat.textureEnabled && !t.pixels.empty() &&
+            (t.width<=0 || t.height<=0 || t.pixels.size()!=size_t(t.width)*t.height*3))
+            throw std::invalid_argument("Expected RGB8 texture");
+    }
+
+    // 1. 只在开始时构建一次 BVH，之后所有射线共享它。
+    BVH bvh(frame.scene);
+    Camera camera(frame.camera,cfg.width);
+    Result result;
+    result.width = camera.width; result.height = camera.height;
+    result.x = cfg.probeX<0 ? camera.width/2 : cfg.probeX;
+    result.y = cfg.probeY<0 ? camera.height/2 : cfg.probeY;
+    if (result.x>=camera.width || result.y>=camera.height)
+        throw std::invalid_argument("Probe pixel outside image");
+    result.direct.assign(size_t(camera.width)*camera.height,cfg.background);
+    result.combined = result.direct;
+
+    // 2. 遍历屏幕像素。图像的第一行是最上面一行。
+    for (int y=0;y<camera.height;++y) {
+        for (int x=0;x<camera.width;++x) {
+            size_t i = size_t(y)*camera.width+x;
+            bool probe = x==result.x && y==result.y;
+
+            // 3. 经过像素中心生成相机主射线。
+            PrimaryRay primary;
+            if (!camera.generatePrimaryRay(x,y,primary)) continue;
+
+            // 4. 在近远裁剪面内寻找最近三角形，恢复 P、N、UV 和材质。
+            HitRecord hit;
+            if (!bvh.intersect(primary.ray,primary.tMin,primary.tMax,hit)) continue;
+            SurfacePoint p = surfaceAt(frame,primary.ray,hit);
+
+            // 5. 直接光 = 可见的 Lambert 漫反射 + Phong 高光。
+            DirectLight direct = computeDirect(frame,bvh,p,-primary.ray.direction,true);
+            result.direct[i] = direct.diffuse+direct.specular;
+
+            // 6. 固定像素编号和种子，对 P 做一次漫反射回弹。
+            Vec3 indirect = computeIndirect(frame,bvh,p,std::uint32_t(i),probe ? &result.path : nullptr);
+
+            // 7. 间接光替代常量环境光，不再额外加入 ka。
+            result.combined[i] = result.direct[i]+indirect;
+            if (probe) {
+                result.P = p.position; result.normal = p.normal;
+                result.objectID = p.objectID; result.face = hit.face;
+                result.indirect = indirect;
+            }
+        }
+    }
+    // 8. 传空前缀只返回缓冲区，便于在小组窗口中显示。
+    if (!cfg.prefix.empty()) saveResults(frame,result);
+    return result;
+}
+
+// 组员接口适配层。让 Source 提供下列四个方法，在同一帧内采集，渲染期间不再读全局变量。
+// 示例：在 GLUT keyboard 的 switch 内写 case 'g': gi::onGIKeyPressed(source); break;
+// 大网格可先在主线程 captureFrame，然后把快照移动给工作线程调用 startGI。
+template<class Source>
+FrameSnapshot captureFrame(Source& source, RayTraceConfig config = {}) {
+    FrameSnapshot frame;
+    frame.camera = source.getCameraState();
+    frame.scene = source.getSceneSnapshot();
+    frame.light = source.getLightState();
+    for (const Mesh& m : frame.scene.objects) {
+        if (!frame.materials.count(m.materialID))
+            frame.materials.emplace(m.materialID,source.getMaterial(m.materialID));
+    }
+    frame.config = config;
+    return frame;
+}
+
+template<class Source>
+Result onGIKeyPressed(Source& source, RayTraceConfig config = {}) {
+    return startGI(captureFrame(source,config));
+}
+
+} // namespace gi
+
+#ifdef GI_DEMO
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <GL/gl.h>
+#pragma comment(lib,"opengl32.lib")
+#pragma comment(lib,"user32.lib")
+#pragma comment(lib,"gdi32.lib")
+#endif
+// 独立联调样例：四面房间、斜放的白色展板和挡板。编号故意不连续。
+// 仅在 /DGI_DEMO 下编译，正式接入小组项目时无需这些模拟数据。
+namespace {
+using namespace gi;
+struct DemoSource {
+    Scene scene;
+    std::map<int,Material> materials;
+    CameraState getCameraState() const {
+        CameraState c;
+        c.eye = {0,0,8}; c.winX = 1.08; c.winY = 0.81;
+        return c;
+    }
+    Scene getSceneSnapshot() const { return scene; }
+    LightState getLightState() const {
+        LightState l;
+        l.position = {0,2.7,1.5};
+        return l;
+    }
+    Material getMaterial(int id) const { return materials.at(id); }
+    void quad(int id, Vec3 a, Vec3 b, Vec3 c, Vec3 d, Vec3 color) {
+        Mesh mesh;
+        mesh.objectID = id; mesh.materialID = id+100;
+        mesh.vertices = {a,b,c,d};
+        mesh.faces = {0,1,2,0,2,3};
+        mesh.texCoords = {{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}};
+        materials[mesh.materialID].baseColor = color;
+        scene.objects.push_back(mesh);
+    }
+    DemoSource() {
+        quad(10,{-4,-2,3},{4,-2,3},{4,-2,-4},{-4,-2,-4},{0.8,0.8,0.8});
+        quad(20,{-4,-2,-4},{4,-2,-4},{4,3,-4},{-4,3,-4},{0.85,0.85,0.85});
+        quad(30,{-4,-2,3},{-4,-2,-4},{-4,3,-4},{-4,3,3},{0.85,0.1,0.1});
+        quad(40,{4,-2,-4},{4,-2,3},{4,3,3},{4,3,-4},{0.1,0.85,0.1});
+        quad(50,{-1,-2,1},{1,-2,-1},{1,1.3,-1},{-1,1.3,1},{0.95,0.95,0.95});
+        quad(60,{-2.7,-2,1.7},{-1.7,-2,1.7},{-1.7,0.5,1.7},{-2.7,0.5,1.7},{0.5,0.55,0.6});
+    }
+};
+#ifdef _WIN32
+
+// 窗口只负责显示。把 CPU 算好的线性 RGB 转成连续的 RGB8，重绘时无需重新光追。
+struct Preview {
+    int width, height;
+    std::vector<unsigned char> rgb;
+
+    explicit Preview(const Result& r) : width(2*r.width+4), height(r.height) {
+        rgb.reserve(size_t(width)*height*3);
+        auto append = [this](Vec3 c) {
+            rgb.push_back(displayByte(c.x));
+            rgb.push_back(displayByte(c.y));
+            rgb.push_back(displayByte(c.z));
+        };
+        // 每行依次放直接光、4 像素分隔线、直接光 + 一次回弹。
+        for (int y=0; y<height; ++y) {
+            size_t row = size_t(y)*r.width;
+            for (int x=0; x<r.width; ++x) append(r.direct[row+x]);
+            for (int x=0; x<4; ++x) append({});
+            for (int x=0; x<r.width; ++x) append(r.combined[row+x]);
+        }
+    }
+
+    void draw(HWND window, HDC dc) const {
+        RECT rect{};
+        GetClientRect(window,&rect);
+        int w = rect.right, h = rect.bottom;
+        if (w<=0 || h<=0) return;
+        float scale = std::min(float(w)/width,float(h)/height);
+        int vw = std::max(1,int(width*scale)), vh = std::max(1,int(height*scale));
+        glClearColor(0.06f,0.07f,0.09f,1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glViewport((w-vw)/2,(h-vh)/2,vw,vh);
+        glPixelStorei(GL_UNPACK_ALIGNMENT,1); // RGB8 行尾没有额外填充
+        glRasterPos2f(-1.0f,1.0f);           // 默认单位矩阵下的视口左上角
+        glPixelZoom(scale,-scale);           // CPU 第 0 行在最上面，向下画
+        glDrawPixels(width,height,GL_RGB,GL_UNSIGNED_BYTE,rgb.data());
+        SwapBuffers(dc);
+    }
+};
+
+struct Viewer {
+    Preview green, gray;
+    HDC dc = nullptr;
+    bool useGray = false;
+
+    void updateTitle(HWND window) const {
+        SetWindowTextW(window,useGray
+            ? L"灰墙    |    左：直接光    右：直接光 + 一次回弹    |    空格切换墙色    Esc 退出"
+            : L"绿墙    |    左：直接光    右：直接光 + 一次回弹    |    空格切换墙色    Esc 退出");
+    }
+};
+
+LRESULT CALLBACK previewProc(HWND window, UINT msg, WPARAM key, LPARAM data) {
+    auto* view = reinterpret_cast<Viewer*>(GetWindowLongPtrW(window,GWLP_USERDATA));
+    if (view && msg==WM_PAINT) {
+        PAINTSTRUCT ps{};
+        BeginPaint(window,&ps);
+        (view->useGray ? view->gray : view->green).draw(window,view->dc);
+        EndPaint(window,&ps);
+        return 0;
+    }
+    if (view && msg==WM_KEYDOWN && key==VK_SPACE && !(data & (1L<<30))) {
+        view->useGray = !view->useGray;
+        view->updateTitle(window);
+        InvalidateRect(window,nullptr,FALSE);
+        return 0;
+    }
+    if (msg==WM_CLOSE || (msg==WM_KEYDOWN && key==VK_ESCAPE)) {
+        PostQuitMessage(0); // 退出消息循环后先释放 GL 上下文，再销毁窗口
+        return 0;
+    }
+    return DefWindowProcW(window,msg,key,data);
+}
+
+int showPreview(const Result& green, const Result& gray) {
+    Viewer view{Preview(green),Preview(gray)};
+    WNDCLASSW wc{};
+    wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = previewProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
+    wc.lpszClassName = L"GIComparison";
+    if (!RegisterClassW(&wc)) throw std::runtime_error("Cannot register preview window");
+    HWND window = CreateWindowW(wc.lpszClassName,L"GI",WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,CW_USEDEFAULT,1100,460,nullptr,nullptr,wc.hInstance,nullptr);
+    if (!window) throw std::runtime_error("Cannot create preview window");
+
+    // WGL 将 Windows 窗口的设备上下文与 OpenGL 关联，不需要额外安装 GLUT。
+    view.dc = GetDC(window);
+    PIXELFORMATDESCRIPTOR fmt{};
+    fmt.nSize = sizeof(fmt);
+    fmt.nVersion = 1;
+    fmt.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    fmt.iPixelType = PFD_TYPE_RGBA;
+    fmt.cColorBits = 24;
+    int format = ChoosePixelFormat(view.dc,&fmt);
+    HGLRC gl = format && SetPixelFormat(view.dc,format,&fmt)
+        ? wglCreateContext(view.dc) : nullptr;
+    bool ready = gl && wglMakeCurrent(view.dc,gl);
+    MSG msg{};
+    int status = 0;
+    if (ready) {
+        SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&view));
+        view.updateTitle(window);
+        ShowWindow(window,SW_SHOW);
+        while ((status=GetMessageW(&msg,nullptr,0,0))>0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        wglMakeCurrent(nullptr,nullptr);
+    }
+    if (gl) wglDeleteContext(gl);
+    ReleaseDC(window,view.dc);
+    DestroyWindow(window);
+    if (!ready) throw std::runtime_error("Cannot initialize OpenGL");
+    return status<0 ? 1 : 0;
+}
+#endif
+}
+
+int main(int argc, char** argv) {
+    try {
+        DemoSource source;
+        gi::RayTraceConfig cfg;
+        cfg.rightWallID = 40;
+        cfg.prefix = "green";
+        auto green = gi::onGIKeyPressed(source,cfg);
+        source.materials.at(140).baseColor = {0.5,0.5,0.5};
+        cfg.prefix = "gray";
+        auto gray = gi::onGIKeyPressed(source,cfg);
+        size_t i = size_t(green.y)*green.width+green.x;
+        gi::Vec3 diff = green.direct[i]-gray.direct[i];
+        std::cout << "P=" << green.P << " direct=" << green.direct[i]
+                  << "\nIndirect green=" << green.indirect << " gray=" << gray.indirect << '\n';
+        if (green.objectID!=50 || green.path.objectID!=40 || gi::dot(diff,diff)>1e-18 ||
+            green.indirect.y<=gray.indirect.y || green.indirect.x>=gray.indirect.x)
+            throw std::runtime_error("Wall comparison failed");
+        std::cout << "PASS: same camera, same direct light, changed indirect light.\n";
+#ifdef _WIN32
+        if (argc<2 || std::string(argv[1])!="--no-window")
+            return showPreview(green,gray);
+#endif
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}
+#endif
