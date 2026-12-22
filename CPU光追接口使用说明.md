@@ -1,4 +1,4 @@
-# CPU 光追接口使用说明
+﻿# CPU 光追接口使用说明
 
 漫游到任意机位，按一次 G，光追模块就用当时屏幕上那一帧生成两张图。相机、挡板、灯光和材质都要取自同一帧。无需切换到预设机位。
 
@@ -27,7 +27,7 @@ gi::Result renderCurrentFrame(ExhibitSource& source) {
 }
 ```
 
-以上四个方法需要补上函数体。可参考 [DemoSource 的完整实现](GI.cpp#L596)。在键盘回调中用已连接当前展厅的 `source` 调用，将结果保存在回调结束后仍可访问的 `gi::Result lastGI` 中。
+以上四个方法需要补上函数体。可参考 [DemoSource 的完整实现](GI.cpp#L700)。在键盘回调中用已连接当前展厅的 `source` 调用，将结果保存在回调结束后仍可访问的 `gi::Result lastGI` 中。
 
 ```cpp
 case 'g':
@@ -44,7 +44,7 @@ case 'G':
 
 ## 2. 各模块需要返回的数据
 
-数据类型见 [GI.cpp 第 48～99 行](GI.cpp#L48)。所有位置和方向使用同一个世界坐标系。按键时保存数据副本，避免计算中途读取下一帧的状态。
+数据类型见 [GI.cpp 第 54～110 行](GI.cpp#L54)。所有位置和方向使用同一个世界坐标系。按键时保存数据副本，避免计算中途读取下一帧的状态。
 
 ### 陈凯宁 · getCameraState()
 
@@ -87,7 +87,7 @@ mesh.texCoords = {{0,0}, {1,0}, {1,1}, {0,0}, {1,1}, {0,1}};
 
 ## 3. 王语睿 · 返回结果与联调
 
-`gi::onGIKeyPressed` 内部依次调用 [captureFrame](GI.cpp#L561) 和 [startGI](GI.cpp#L493)。组员无需创建 BVH 或发射射线。
+`gi::onGIKeyPressed` 内部依次调用 [captureFrame](GI.cpp#L665) 和 [startGI](GI.cpp#L583)。组员无需创建 BVH 或发射射线。
 
 | 输出 | 内容 |
 |---|---|
@@ -99,18 +99,20 @@ mesh.texCoords = {{0,0}, {1,0}, {1,1}, {0,0}, {1,1}, {0,1}};
 
 **绿墙对照实验**　在调用前设置 `cfg.probeX / probeY` 为白色展板上的输出像素坐标，默认取画面中心。将 `cfg.rightWallID` 设为绿墙的 objectID，仅用于筛选日志路径。固定机位、几何、灯光、采样数与 seed，只把绿墙改成灰墙，两次分别用前缀 `green` 和 `gray`。对比两份日志，确认 P 相同、直接光不变、间接光绿色分量发生变化。若 `lastGI.face == -1`，说明观察像素未命中表面。
 
-**独立自测**　在 VS 的 x64 Native Tools 命令提示符中进入仓库目录，运行以下命令。演示使用内置场景，成功时输出 `PASS`。
+**独立自测**　在 VS 的 x64 Native Tools 命令提示符中进入仓库目录，运行以下命令。运行无窗口自测，成功时输出 `PASS`。
 
 ```bat
 cl /nologo /std:c++17 /utf-8 /EHsc /O2 /DGI_DEMO GI.cpp
-GI.exe
+GI.exe --no-window
 ```
 
 ### 独立测试窗口（Windows）
 
-自测通过后自动打开窗口。左图为直接光，右图为直接光加一次漫反射回弹。按空格在绿墙和灰墙之间切换，按 Esc 退出。运行 `GI.exe --no-window` 可仅保存文件并退出。
+在 VS 中打开 GI_Demo.sln，选 Release x64 后按 F5。启动时蓝球表示玻璃网格的位置。按 G 开始后台计算，首次完成后左图显示含玻璃反射和折射的直接光，右图再加一次漫反射回弹。再次按 G 返回预览。空格切换绿墙和灰墙，首次查看另一种墙色的 GI 时单独计算，之后使用缓存。计算时 G 和空格暂时停用。Esc 关闭窗口，已启动的后台任务会继续完成。
 
-[Preview::draw](GI.cpp#L652) 使用 Windows 自带的 OpenGL 兼容接口，CPU 负责计算全部像素。窗口重绘、缩放或切换墙色时直接使用缓存。
+**接入玻璃材质**　设置 `material.glass = true` 和 `material.ior = 1.5`。玻璃网格需封闭，三角面朝外，平滑法线也朝外。共用现有 BVH，无需提供球心或半径。参考 [经纬球生成](GI.cpp#L726) 和 [递归着色](GI.cpp#L475)。仅在 `cfg.enableGI` 开启时追踪精确菲涅耳反射与折射，`cfg.maxSpecularDepth` 默认 8。支持空气中互不嵌套的玻璃，直线阴影检测将其视作遮挡，不模拟折射焦散。
+
+[Preview::draw](GI.cpp#L804) 使用 Windows 自带的 OpenGL 兼容接口，CPU 负责计算全部像素。窗口重绘、缩放时直接使用缓存。
 
 | 函数 | 用途 |
 |---|---|

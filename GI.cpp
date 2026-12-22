@@ -1,4 +1,4 @@
-// 迷你三维展厅：同机位 CPU 光线追踪（C++17）
+﻿// 迷你三维展厅：同机位 CPU 光线追踪（C++17）
 // 阅读顺序：先看文件末尾的 startGI，再按编号回看对应函数。
 // 接入：在主程序的一个 .cpp 中包含本文件，或将接口声明移入公共头文件。
 // 独立演示：在 VS 的 x64 Native Tools 命令提示符中运行
@@ -7,6 +7,11 @@
 // 不定义 GI_DEMO 时没有 main，不会抢占小组程序入口。所有计算均在 CPU 上完成。
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <thread>
+#include <utility>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +20,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -73,6 +79,9 @@ struct Material {
     double ka = 0, kd = 0.7, ks = 0.1, shininess = 32;
     Texture texture;
     bool textureEnabled = false;
+    // 玻璃使用封闭网格，外部为空气。普通材质保持原有着色流程。
+    bool glass = false;
+    double ior = 1.5;
 };
 struct LightState {
     Vec3 position{3,3,4}, color{1,1,1};
@@ -85,7 +94,9 @@ struct RayTraceConfig {
     std::uint32_t seed = 12345;
     double epsilon = 0.0001;
     bool enableGI = true;
-    Vec3 background{0.45,0.62,0.74}; // 仅用于主射线未命中时的显示
+    int workers = 1; // 在调试器里可设为 1，逐行跟踪像素
+    int maxSpecularDepth = 8; // 玻璃界面次数，与漫反射回弹次数分开计数
+    Vec3 background{0.45,0.62,0.74}; // 相机及玻璃视线未命中的背景
     int probeX = -1, probeY = -1;    // 观察像素 P，默认画面中心
     int rightWallID = -1;            // 实验三填入绿墙物体编号，记录经过右墙的路径
     std::string prefix = "GI";       // 每次输出使用此前缀，改色前后请用不同前缀
@@ -308,6 +319,7 @@ struct SurfacePoint {
     Vec3 position, normal, geometricNormal, albedo;
     Vec2 uv;
     const Material* material;
+    bool entering; // 先用原始面绕序判定入射侧，再调整法线方向
     int objectID;
 };
 
@@ -323,7 +335,8 @@ SurfacePoint surfaceAt(const FrameSnapshot& frame, const Ray& ray, const HitReco
     Vec3 A = m.vertices[idx[0]];
     p.geometricNormal = unit(cross(m.vertices[idx[1]]-A,m.vertices[idx[2]]-A));
     // 展厅墙面按双面处理，法线朝向射线来的一侧。几何法线专用于偏移射线起点。
-    if (dot(p.geometricNormal,ray.direction)>0) p.geometricNormal = -p.geometricNormal;
+    p.entering = dot(p.geometricNormal,ray.direction)<0;
+    if (!p.entering) p.geometricNormal = -p.geometricNormal;
     p.normal = p.geometricNormal;
     if (!m.normals.empty()) {
         Vec3 n = unit(m.normals[idx[0]]*a+m.normals[idx[1]]*b+m.normals[idx[2]]*c);
@@ -398,8 +411,37 @@ struct BounceLog {
     Vec3 direction, Q, incoming;
     double t = 0;
 };
+// 介质界面：I、N 均归一化，N 朝向入射介质。F 为非偏振光的能量反射率。
+struct FresnelResult {
+    Vec3 reflected{}, transmitted{};
+    double F = 1;
+    bool tir = false;
+};
+
+FresnelResult computeFresnel(Vec3 I, Vec3 N, double n1, double n2) {
+    FresnelResult f;
+    double ci = std::clamp(-dot(I,N),0.0,1.0);
+    f.reflected = unit(I+N*(2*ci));
+    if (n1==n2) { f.F=0; f.transmitted=I; return f; }
+    double eta = n1/n2;
+    double k = 1-eta*eta*(1-ci*ci); // Snell 定律：k = cos²θt
+    if (k<=0) { f.tir=true; return f; } // 临界角及以上没有透射能流
+    double ct = std::sqrt(k);
+    f.transmitted = unit(I*eta+N*(eta*ci-ct));
+    // 精确 Fresnel：先算两种偏振的振幅，再对平方取平均。
+    double rs = (n1*ci-n2*ct)/(n1*ci+n2*ct);
+    double rp = (n2*ci-n1*ct)/(n2*ci+n1*ct);
+    f.F = std::clamp((rs*rs+rp*rp)*0.5,0.0,1.0);
+    return f;
+}
+
+// 保留两份贡献，直接光图和 GI 图共用同一组玻璃光路。
+struct Radiance { Vec3 direct{}, indirect{}; };
+Radiance traceSurface(const FrameSnapshot&,const BVH&,const SurfacePoint&,Vec3,
+                      std::uint32_t,int,bool,BounceLog*);
+
 Vec3 computeIndirect(const FrameSnapshot& frame, const BVH& bvh, const SurfacePoint& p,
-                     std::uint32_t pixelIndex, BounceLog* log) {
+                     std::uint32_t pixelIndex, int depth, BounceLog* log) {
     const auto& cfg = frame.config;
     if (!cfg.enableGI || cfg.maxBounces==0 || p.material->kd==0) return {};
     Vec3 sum{};
@@ -411,7 +453,12 @@ Vec3 computeIndirect(const FrameSnapshot& frame, const BVH& bvh, const SurfacePo
         HitRecord hit;
         if (!bvh.intersect(bounce,cfg.epsilon,INF,hit)) continue;
         SurfacePoint q = surfaceAt(frame,bounce,hit);
-        // 在 Q 处只计算灯的直接漫反射，不继续递归。光路为 L → Q → P → E。
+        // 半球射线若遇到玻璃，继续走镜面路径。false 表示漫反射次数已经用完。
+        if (q.material->glass) {
+            sum = sum+traceSurface(frame,bvh,q,D,pixelIndex,depth,false,nullptr).direct;
+            continue;
+        }
+        // 在普通表面 Q 处只计算灯的直接漫反射。光路为 L → Q → P → E。
         DirectLight lightQ = computeDirect(frame,bvh,q,-D,false);
         sum = sum+lightQ.diffuse;
         if (log && log->sample<0 && lightQ.visible &&
@@ -421,6 +468,49 @@ Vec3 computeIndirect(const FrameSnapshot& frame, const BVH& bvh, const SurfacePo
     // 余弦采样 pdf=cosθ/π，抵消 Lambert 积分中的 cosθ/π。
     // 未命中或被挡住的样本也计入分母，避免暗处被错误提亮。
     return p.albedo*sum*(p.material->kd/cfg.samples);
+}
+
+// 对已经求交的表面着色。玻璃和普通模型共用 BVH，算法不需要球心、半径或焦点。
+// 适用于空气中互不嵌套的封闭玻璃。点光源阴影沿直线检测，暂不求折射焦散。
+Radiance traceSurface(const FrameSnapshot& frame,const BVH& bvh,const SurfacePoint& p,
+                      Vec3 I,std::uint32_t pixel,int depth,bool allowDiffuse,BounceLog* log) {
+    const auto& cfg = frame.config;
+    if (!p.material->glass || !cfg.enableGI) {
+        // 预览时用玻璃的基础色显示轮廓，按 G 后才进行精确折射。
+        auto light = computeDirect(frame,bvh,p,-I,allowDiffuse);
+        Radiance c{light.diffuse+light.specular,{}};
+        if (allowDiffuse)
+            c.indirect = computeIndirect(frame,bvh,p,pixel,depth,log);
+        return c;
+    }
+    if (depth<=0) return {}; // 截断剩余的内部反射
+    double n1 = p.entering ? 1.0 : p.material->ior;
+    double n2 = p.entering ? p.material->ior : 1.0;
+    Vec3 G = p.geometricNormal;
+    auto f = computeFresnel(I,p.normal,n1,n2);
+    // 掠射时插值法线可能将子射线送到三角面的错误一侧，此时改用面法线。
+    if (dot(f.reflected,G)<=0 || (!f.tir && dot(f.transmitted,G)>=0))
+        f = computeFresnel(I,G,n1,n2);
+
+    Radiance total{};
+    auto follow = [&](Vec3 direction,double side,double weight) {
+        if (weight<=0) return;
+        // 反射留在原介质，折射跨过界面。每次改变方向后都要重新求最近交点。
+        Ray child{p.position+G*(side*cfg.epsilon),direction};
+        HitRecord hit;
+        Radiance c{};
+        if (bvh.intersect(child,cfg.epsilon,INF,hit)) {
+            auto q = surfaceAt(frame,child,hit);
+            c = traceSurface(frame,bvh,q,direction,pixel,depth-1,allowDiffuse,nullptr);
+        } else if (allowDiffuse) {
+            c.direct = cfg.background; // 从玻璃看到展厅开口时显示背景
+        }
+        total.direct = total.direct+c.direct*weight;
+        total.indirect = total.indirect+c.indirect*weight;
+    };
+    follow(f.reflected,1,f.F);
+    if (!f.tir) follow(f.transmitted,-1,1-f.F);
+    return total;
 }
 
 // 7、8. 图像保留线性浮点数，写入 BMP 时才截断并转为 sRGB。
@@ -493,6 +583,8 @@ void saveResults(const FrameSnapshot& frame,const Result& result) {
 Result startGI(const FrameSnapshot& frame) {
     const auto& cfg = frame.config;
     const auto& l = frame.light;
+    if (cfg.maxSpecularDepth<1 || cfg.maxSpecularDepth>64)
+        throw std::invalid_argument("Glass depth must be in [1,64]");
     if (cfg.epsilon<=0 || cfg.maxBounces<0 || cfg.maxBounces>1 ||
         (cfg.enableGI && cfg.maxBounces && cfg.samples<=0))
         throw std::invalid_argument("Only zero or one bounce supported; check samples/epsilon");
@@ -500,6 +592,8 @@ Result startGI(const FrameSnapshot& frame) {
         throw std::invalid_argument("Invalid light attenuation");
     for (const Mesh& m : frame.scene.objects) {
         const auto& mat = frame.materials.at(m.materialID);
+        if (mat.glass && (!std::isfinite(mat.ior) || mat.ior<=0))
+            throw std::invalid_argument("Invalid glass IOR");
         const auto& t = mat.texture;
         if (mat.textureEnabled && !t.pixels.empty() &&
             (t.width<=0 || t.height<=0 || t.pixels.size()!=size_t(t.width)*t.height*3))
@@ -519,7 +613,7 @@ Result startGI(const FrameSnapshot& frame) {
     result.combined = result.direct;
 
     // 2. 遍历屏幕像素。图像的第一行是最上面一行。
-    for (int y=0;y<camera.height;++y) {
+    auto renderRow = [&](int y) {
         for (int x=0;x<camera.width;++x) {
             size_t i = size_t(y)*camera.width+x;
             bool probe = x==result.x && y==result.y;
@@ -533,22 +627,32 @@ Result startGI(const FrameSnapshot& frame) {
             if (!bvh.intersect(primary.ray,primary.tMin,primary.tMax,hit)) continue;
             SurfacePoint p = surfaceAt(frame,primary.ray,hit);
 
-            // 5. 直接光 = 可见的 Lambert 漫反射 + Phong 高光。
-            DirectLight direct = computeDirect(frame,bvh,p,-primary.ray.direction,true);
-            result.direct[i] = direct.diffuse+direct.specular;
-
-            // 6. 固定像素编号和种子，对 P 做一次漫反射回弹。
-            Vec3 indirect = computeIndirect(frame,bvh,p,std::uint32_t(i),probe ? &result.path : nullptr);
-
-            // 7. 间接光替代常量环境光，不再额外加入 ka。
-            result.combined[i] = result.direct[i]+indirect;
+            // 5～7. 普通表面执行直接光和一次回弹，玻璃递归追踪反射、折射两条路径。
+            auto color = traceSurface(frame,bvh,p,primary.ray.direction,std::uint32_t(i),
+                                      cfg.maxSpecularDepth,true,probe ? &result.path : nullptr);
+            result.direct[i] = color.direct;
+            result.combined[i] = color.direct+color.indirect;
             if (probe) {
                 result.P = p.position; result.normal = p.normal;
                 result.objectID = p.objectID; result.face = hit.face;
-                result.indirect = indirect;
+                result.indirect = color.indirect;
             }
         }
-    }
+    };
+    // 每个线程独占一行输出，几何和材质只读，采样序列由像素编号决定。
+    int count = std::clamp(cfg.workers,1,std::min(camera.height,32));
+    std::atomic<int> nextRow{0};
+    auto renderRows = [&]() {
+        for (;;) {
+            int y = nextRow.fetch_add(1);
+            if (y>=camera.height) break;
+            renderRow(y);
+        }
+    };
+    std::vector<std::future<void>> jobs;
+    for (int i=1;i<count;++i) jobs.push_back(std::async(std::launch::async,renderRows));
+    renderRows();
+    for (auto& job : jobs) job.get();
     // 8. 传空前缀只返回缓冲区，便于在小组窗口中显示。
     if (!cfg.prefix.empty()) saveResults(frame,result);
     return result;
@@ -617,13 +721,59 @@ struct DemoSource {
         materials[mesh.materialID].baseColor = color;
         scene.objects.push_back(mesh);
     }
+    // 纬度从北极到南极，经度绕 Y 轴一周。两极各用一个顶点，经度接缝共享顶点。
+    // 三角形按外侧逆时针排列，进入/离开玻璃由绕序决定，顶点法线用于平滑折射。
+    void addGlassSphere(Vec3 center,double radius,int lat,int lon) {
+        Mesh m;
+        m.objectID=70; m.materialID=170;
+        auto vertex = [&](Vec3 n) {
+            m.vertices.push_back(center+n*radius);
+            m.normals.push_back(n);
+        };
+        vertex({0,1,0});
+        for (int i=1;i<lat;++i) {
+            double theta = PI*i/lat;
+            for (int j=0;j<lon;++j) {
+                double phi = 2*PI*j/lon;
+                vertex({std::sin(theta)*std::cos(phi),std::cos(theta),
+                        std::sin(theta)*std::sin(phi)});
+            }
+        }
+        int south = int(m.vertices.size());
+        vertex({0,-1,0});
+        for (int j=0;j<lon;++j) {
+            int a=1+j, b=1+(j+1)%lon;
+            m.faces.insert(m.faces.end(),{0,b,a});
+            for (int i=1;i<lat-1;++i) {
+                m.faces.insert(m.faces.end(),{a,b,a+lon,b,b+lon,a+lon});
+                a+=lon; b+=lon;
+            }
+            m.faces.insert(m.faces.end(),{a,b,south});
+        }
+        Material& glass = materials[m.materialID];
+        glass.glass=true; glass.ior=1.5;
+        glass.baseColor={0.38,0.66,0.85}; // 仅用于未按 G 时的预览
+        scene.objects.push_back(std::move(m));
+    }
+
     DemoSource() {
         quad(10,{-4,-2,3},{4,-2,3},{4,-2,-4},{-4,-2,-4},{0.8,0.8,0.8});
         quad(20,{-4,-2,-4},{4,-2,-4},{4,3,-4},{-4,3,-4},{0.85,0.85,0.85});
         quad(30,{-4,-2,3},{-4,-2,-4},{-4,3,-4},{-4,3,3},{0.85,0.1,0.1});
         quad(40,{4,-2,-4},{4,-2,3},{4,3,3},{4,3,-4},{0.1,0.85,0.1});
         quad(50,{-1,-2,1},{1,-2,-1},{1,1.3,-1},{-1,1.3,1},{0.95,0.95,0.95});
-        quad(60,{-2.7,-2,1.7},{-1.7,-2,1.7},{-1.7,0.5,1.7},{-2.7,0.5,1.7},{0.5,0.55,0.6});
+        quad(60,{-2.7,-2,-1},{-1.7,-2,-1},{-1.7,0.5,-1},{-2.7,0.5,-1},{0.5,0.55,0.6});
+        // 棋盘格提供直线参照，便于观察透过球体产生的倒像与弯曲。
+        auto& floor = materials[110];
+        floor.textureEnabled=true;
+        auto& tex = floor.texture;
+        tex.width=512; tex.height=448;
+        for (int y=0;y<tex.height;++y)
+            for (int x=0;x<tex.width;++x) {
+                unsigned char c = ((x/32+y/32)%2) ? 225 : 112;
+                tex.pixels.insert(tex.pixels.end(),{c,c,c});
+            }
+        addGlassSphere({-1.15,-0.98,2.32},1.02,48,96);
     }
 };
 #ifdef _WIN32
@@ -633,7 +783,8 @@ struct Preview {
     int width, height;
     std::vector<unsigned char> rgb;
 
-    explicit Preview(const Result& r) : width(2*r.width+4), height(r.height) {
+    explicit Preview(const Result& r,bool pair=true)
+        : width(pair ? 2*r.width+4 : r.width), height(r.height) {
         rgb.reserve(size_t(width)*height*3);
         auto append = [this](Vec3 c) {
             rgb.push_back(displayByte(c.x));
@@ -644,6 +795,7 @@ struct Preview {
         for (int y=0; y<height; ++y) {
             size_t row = size_t(y)*r.width;
             for (int x=0; x<r.width; ++x) append(r.direct[row+x]);
+            if (!pair) continue;
             for (int x=0; x<4; ++x) append({});
             for (int x=0; x<r.width; ++x) append(r.combined[row+x]);
         }
@@ -667,15 +819,53 @@ struct Preview {
     }
 };
 
+// 打开窗口时只算快速预览。G 捕获当前墙色的快照，工作线程不访问窗口或实时场景。
 struct Viewer {
-    Preview green, gray;
+    DemoSource& source;
+    RayTraceConfig cfg;
     HDC dc = nullptr;
-    bool useGray = false;
+    bool useGray = false, showGI = false;
+    std::unique_ptr<Preview> quick[2], offline[2];
+    std::future<Result> task;
+    int pending = -1;
 
-    void updateTitle(HWND window) const {
-        SetWindowTextW(window,useGray
-            ? L"灰墙    |    左：直接光    右：直接光 + 一次回弹    |    空格切换墙色    Esc 退出"
-            : L"绿墙    |    左：直接光    右：直接光 + 一次回弹    |    空格切换墙色    Esc 退出");
+    Viewer(DemoSource& s,RayTraceConfig c) : source(s),cfg(c) {
+        for (int i=0;i<2;++i) {
+            auto frame = snapshot(i);
+            frame.config.enableGI=false;
+            frame.config.prefix.clear();
+            quick[i]=std::make_unique<Preview>(startGI(frame),false);
+        }
+    }
+    FrameSnapshot snapshot(int gray) {
+        auto frame = captureFrame(source,cfg);
+        if (gray) frame.materials.at(140).baseColor={0.5,0.5,0.5};
+        frame.config.prefix = gray ? "gray" : "green";
+        return frame;
+    }
+    void refresh(HWND window) {
+        std::wstring title = useGray ? L"灰墙" : L"绿墙";
+        if (pending>=0) title += L"  |  正在离线计算 GI 和精确菲涅耳…";
+        else if (showGI) title += L"  |  左：玻璃直接光    右：玻璃 + 一次回弹    G 返回预览";
+        else title += L"  |  预览（蓝色为玻璃网格）    G 开启 GI 和精确菲涅耳";
+        title += L"    空格切换墙色    Esc 退出";
+        SetWindowTextW(window,title.c_str());
+        InvalidateRect(window,nullptr,FALSE);
+    }
+    void request(HWND window) {
+        if (!showGI || offline[useGray]) { refresh(window); return; }
+        auto frame = snapshot(useGray);
+        if (!SetTimer(window,1,100,nullptr)) throw std::runtime_error("Cannot start GI timer");
+        task = std::async(std::launch::async,[f=std::move(frame)] { return startGI(f); });
+        pending = int(useGray);
+        refresh(window);
+    }
+    void poll(HWND window) {
+        if (pending<0 || task.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+        KillTimer(window,1);
+        offline[pending] = std::make_unique<Preview>(task.get());
+        pending=-1;
+        refresh(window);
     }
 };
 
@@ -684,14 +874,27 @@ LRESULT CALLBACK previewProc(HWND window, UINT msg, WPARAM key, LPARAM data) {
     if (view && msg==WM_PAINT) {
         PAINTSTRUCT ps{};
         BeginPaint(window,&ps);
-        (view->useGray ? view->gray : view->green).draw(window,view->dc);
+        auto& image = view->showGI && view->pending<0 ?
+                      view->offline[view->useGray] : view->quick[view->useGray];
+        image->draw(window,view->dc);
         EndPaint(window,&ps);
         return 0;
     }
-    if (view && msg==WM_KEYDOWN && key==VK_SPACE && !(data & (1L<<30))) {
-        view->useGray = !view->useGray;
-        view->updateTitle(window);
-        InvalidateRect(window,nullptr,FALSE);
+    if (view && (msg==WM_TIMER || (msg==WM_KEYDOWN && (key=='G' || key==VK_SPACE)))) {
+        try {
+            if (msg==WM_TIMER) view->poll(window);
+            else if (view->pending<0 && !(data & (1L<<30))) {
+                if (key=='G') view->showGI = !view->showGI;
+                else view->useGray = !view->useGray;
+                view->request(window);
+            }
+        } catch (const std::exception& e) {
+            KillTimer(window,1);
+            view->pending=-1;
+            view->showGI=false;
+            view->refresh(window);
+            MessageBoxA(window,e.what(),"GI error",MB_ICONERROR);
+        }
         return 0;
     }
     if (msg==WM_CLOSE || (msg==WM_KEYDOWN && key==VK_ESCAPE)) {
@@ -701,8 +904,8 @@ LRESULT CALLBACK previewProc(HWND window, UINT msg, WPARAM key, LPARAM data) {
     return DefWindowProcW(window,msg,key,data);
 }
 
-int showPreview(const Result& green, const Result& gray) {
-    Viewer view{Preview(green),Preview(gray)};
+int showPreview(DemoSource& source, RayTraceConfig cfg) {
+    Viewer view(source,cfg);
     WNDCLASSW wc{};
     wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = previewProc;
@@ -730,7 +933,7 @@ int showPreview(const Result& green, const Result& gray) {
     int status = 0;
     if (ready) {
         SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&view));
-        view.updateTitle(window);
+        view.refresh(window);
         ShowWindow(window,SW_SHOW);
         while ((status=GetMessageW(&msg,nullptr,0,0))>0) {
             TranslateMessage(&msg);
@@ -751,7 +954,35 @@ int main(int argc, char** argv) {
     try {
         DemoSource source;
         gi::RayTraceConfig cfg;
+        cfg.workers = std::clamp(int(std::thread::hardware_concurrency()),1,12);
         cfg.rightWallID = 40;
+#ifdef _WIN32
+        if (argc<2 || std::string(argv[1])!="--no-window")
+            return showPreview(source,cfg);
+#endif
+        // 无窗口自测：垂直入射反射率为 4%，从玻璃向空气以 60 度入射产生全反射。
+        auto normal = gi::computeFresnel({0,0,-1},{0,0,1},1,1.5);
+        auto oblique = gi::computeFresnel({std::sqrt(0.75),0,-0.5},{0,0,1},1,1.5);
+        auto internal = gi::computeFresnel({std::sqrt(0.75),0,-0.5},{0,0,1},1.5,1);
+        if (std::abs(normal.F-0.04)>1e-10 || std::abs(oblique.F-0.08918671)>1e-7 ||
+            !internal.tir || internal.F!=1 || std::abs(oblique.transmitted.x-std::sqrt(0.75)/1.5)>1e-10)
+            throw std::runtime_error("Fresnel test failed");
+        // 穿过球心的测试射线应依次命中同一个网格的正面和背面。
+        auto frame = gi::captureFrame(source,cfg);
+        gi::BVH bvh(frame.scene);
+        auto& ball = frame.scene.objects.back();
+        gi::Vec3 center = (ball.vertices.front()+ball.vertices.back())*0.5;
+        gi::Ray ray{frame.camera.eye,gi::unit(center-frame.camera.eye)};
+        for (bool entering : {true,false}) {
+            gi::HitRecord hit;
+            if (!bvh.intersect(ray,cfg.epsilon,gi::INF,hit))
+                throw std::runtime_error("Glass intersection missing");
+            auto p = gi::surfaceAt(frame,ray,hit);
+            if (!p.material->glass || p.entering!=entering || gi::dot(ray.direction,p.normal)>-0.999)
+                throw std::runtime_error("Glass winding or normal failed");
+            ray.origin = p.position+ray.direction*cfg.epsilon;
+        }
+        std::cout << "PASS: closed glass path, Fresnel angles and total internal reflection.\n";
         cfg.prefix = "green";
         auto green = gi::onGIKeyPressed(source,cfg);
         source.materials.at(140).baseColor = {0.5,0.5,0.5};
@@ -765,10 +996,6 @@ int main(int argc, char** argv) {
             green.indirect.y<=gray.indirect.y || green.indirect.x>=gray.indirect.x)
             throw std::runtime_error("Wall comparison failed");
         std::cout << "PASS: same camera, same direct light, changed indirect light.\n";
-#ifdef _WIN32
-        if (argc<2 || std::string(argv[1])!="--no-window")
-            return showPreview(green,gray);
-#endif
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
