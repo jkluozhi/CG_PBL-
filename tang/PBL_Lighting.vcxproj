@@ -74,9 +74,8 @@
     <ClCompile Include="PBL_Lighting.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="stb_image.h" />
-    <None Include="textures\earth.jpg" />
-    <None Include="textures\checker.png" />
+    <None Include="textures\earth.bmp" />
+    <None Include="textures\checker.bmp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

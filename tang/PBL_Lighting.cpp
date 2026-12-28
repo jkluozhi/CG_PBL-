@@ -5,7 +5,7 @@
     1) 自编 CPU 管线：透视投影、近平面裁剪、三角形光栅化、相机深度缓冲（zbuf）；
     2) Phong 局部光照：环境 + Lambert 漫反射 + Phong 高光，Flat / Gouraud / Phong 三种着色；
        光源：主光 L0（顶灯）、第二可移动点光源 L1、天花板面光源（矩形 N×N 采样）；
-    3) 纹理采样：双线性 + sRGB 逆传递码；地球仪贴图 earth.jpg、承影面贴图 checker.png；
+    3) 纹理采样：双线性 + sRGB 逆传递码；地球仪贴图 earth.bmp、承影面贴图 checker.bmp；
     4) 阴影：从点光源出发的透视阴影图（光源深度缓冲）+ 2x2 PCF，三种着色都参与阴影；
     5) 实验二：固定机位/灯/承影面，只移动挡板，使承影面上同一表面点 S 进出阴影；
        按 l 打印 S 的相机深度、UV/纹理采样、光源空间深度 zL、阴影图深度 zS 与判定结果。
@@ -26,9 +26,6 @@
 #include <windows.h>
 #define GLUT_DISABLE_ATEXIT_HACK
 #include "GLUT.H"
-
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,9 +87,12 @@ static inline void rgbToByte(const Vec3& c, unsigned char out[3]) {
 }
 
 /*==============================================================================
-  ★ 接口 2：纹理采样（加载用第三方 stb_image，采样全部自写）
+  ★ 接口 2：纹理采样（BMP 读取与采样全部自写，不依赖第三方图片库）
   ------------------------------------------------------------------------------
   · rgb 为已解码的 RGB8，顶行在上（sRGB）；
+  · load(path) 读 24 位未压缩 BMP：14 字节文件头 + 40 字节信息头（BITMAPINFOHEADER），
+    像素按 BGR 存、默认底行在前（height>0 时倒序读；height<0 为顶行在前），
+    每行字节数补到 4 的倍数（padding）；
   · sample(u, v)：u、v 自动平铺到 [0,1]，v=0 是图片底行；
     双线性过滤在"线性 RGB"里做（先把 4 个 texel 做 sRGB 逆传递码再插值），
     返回线性 RGB；无纹理时调用方用 Kd。
@@ -102,12 +102,37 @@ struct Texture {
     std::vector<unsigned char> rgb;
     Texture() : w(0), h(0) {}
     bool load(const char* path) {
-        int ww = 0, hh = 0, comp = 0;
-        unsigned char* px = stbi_load(path, &ww, &hh, &comp, 3);
-        if (!px) return false;
+        FILE* f = fopen(path, "rb");
+        if (!f) return false;
+        unsigned char fh[14], ih[40];
+        if (fread(fh, 1, 14, f) != 14 || fread(ih, 1, 40, f) != 40) { fclose(f); return false; }
+        if (fh[0] != 'B' || fh[1] != 'M') { fclose(f); return false; }
+        int dataOff = (int)(fh[10] | (fh[11] << 8) | (fh[12] << 16) | (fh[13] << 24));
+        int ww = (int)(ih[4] | (ih[5] << 8) | (ih[6] << 16) | (ih[7] << 24));
+        int hh = (int)(ih[8] | (ih[9] << 8) | (ih[10] << 16) | (ih[11] << 24));
+        int bpp = (int)(ih[14] | (ih[15] << 8));
+        int comp = (int)(ih[16] | (ih[17] << 8) | (ih[18] << 16) | (ih[19] << 24));
+        if (ww <= 0 || hh == 0 || bpp != 24 || comp != 0) { fclose(f); return false; }
+        bool topDown = (hh < 0);
+        if (hh < 0) hh = -hh;
+        int rowBytes = ww * 3;
+        int pad = (4 - rowBytes % 4) % 4;
+        std::vector<unsigned char> raw((size_t)(rowBytes + pad) * hh);
+        fseek(f, (long)dataOff, SEEK_SET);
+        if (fread(raw.data(), 1, raw.size(), f) != raw.size()) { fclose(f); return false; }
+        fclose(f);
         w = ww; h = hh;
-        rgb.assign(px, px + (size_t)w * h * 3);
-        stbi_image_free(px);
+        rgb.assign((size_t)w * h * 3, 0);
+        for (int y = 0; y < h; ++y) {
+            int sy = topDown ? y : (h - 1 - y);     /* BMP 底行在前 -> 翻成顶行在上 */
+            const unsigned char* src = &raw[(size_t)sy * (rowBytes + pad)];
+            unsigned char* dst = &rgb[(size_t)y * w * 3];
+            for (int x = 0; x < w; ++x) {
+                dst[x * 3 + 0] = src[x * 3 + 2];    /* BGR -> RGB */
+                dst[x * 3 + 1] = src[x * 3 + 1];
+                dst[x * 3 + 2] = src[x * 3 + 0];
+            }
+        }
         return true;
     }
     bool ok() const { return w > 0 && h > 0 && !rgb.empty(); }
@@ -261,7 +286,7 @@ struct Camera {
 };
 
 /*==============================================================================
-  5. 场景：承影面（棋盘纹理）、地球仪（earth.jpg）、可移动挡板（薄板）
+  5. 场景：承影面（棋盘纹理）、地球仪（earth.bmp）、可移动挡板（薄板）
 ==============================================================================*/
 struct Vtx {
     Vec3 p, n;   /* 世界坐标、世界空间单位法向 */
@@ -278,7 +303,7 @@ struct SceneMesh {
     SceneMesh() : objectID(0), movable(false) {}
 };
 
-static Texture    g_tex[2];          /* 0 棋盘 checker.png  1 地球仪 earth.jpg */
+static Texture    g_tex[2];          /* 0 棋盘 checker.bmp  1 地球仪 earth.bmp */
 static SceneMesh  g_meshes[3];       /* 0 承影面  1 地球仪  2 可移动挡板 */
 static Light      g_lights[2];       /* 0 顶灯 L0（主光）  1 可移动点光源 L1（默认关闭） */
 static AreaLight  g_area;            /* 天花板面光源（默认开启） */
@@ -347,7 +372,7 @@ static void buildGround() {
         }
 }
 
-/* 地球仪：UV 球，r=1.15，球心 (-1.7, 1.15, 0)；等距圆柱贴图 earth.jpg
+/* 地球仪：UV 球，r=1.15，球心 (-1.7, 1.15, 0)；等距圆柱贴图 earth.bmp
    u = 经度/2π（向右增加），v = 纬度（南极 0 → 北极 1） */
 static void buildGlobe() {
     SceneMesh& m = g_meshes[1];
@@ -1130,8 +1155,8 @@ static void keyboard(unsigned char key, int, int) {
 }
 
 int main(int argc, char** argv) {
-    if (!g_tex[0].load("textures/checker.png")) printf("[warn] textures/checker.png 读取失败（承影面将用纯色）\n");
-    if (!g_tex[1].load("textures/earth.jpg"))   printf("[warn] textures/earth.jpg 读取失败（地球仪将用纯色）\n");
+    if (!g_tex[0].load("textures/checker.bmp")) printf("[warn] textures/checker.bmp 读取失败（承影面将用纯色）\n");
+    if (!g_tex[1].load("textures/earth.bmp"))   printf("[warn] textures/earth.bmp 读取失败（地球仪将用纯色）\n");
     buildScene();
 
     g_cam.eye = Vec3(0.6, 3.4, 8.6);      /* 实验二固定机位 E */
