@@ -1,4 +1,4 @@
-// 迷你三维展厅：同机位 CPU 光线追踪（C++17）
+﻿// 迷你三维展厅：同机位 CPU 光线追踪（C++17）
 // 阅读顺序：先看文件末尾的 startGI，再按编号回看对应函数。
 // 接入：在主程序的一个 .cpp 中包含本文件，或将接口声明移入公共头文件。
 // 独立演示：在 VS 的 x64 Native Tools 命令提示符中运行
@@ -16,6 +16,10 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <filesystem>
+#include <functional>
+#include <locale>
+#include <sstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -81,17 +85,117 @@ struct RgbCoefficient : Vec3 {
     RgbCoefficient(double r,double g,double b) : Vec3{r,g,b} {}
     RgbCoefficient(Vec3 v) : Vec3(v) {}
 };
+enum class MaterialType { Diffuse, Phong, Mirror, Dielectric };
 struct Material {
     Vec3 baseColor{1,1,1};  // 纯色材质采用线性 RGB
-    double ka = 0;
+    RgbCoefficient ka{0};
     RgbCoefficient kd{0.7}, ks{0.1};  // 线性 RGB，逐通道调制漫反射与镜面高光
     double shininess = 32;
     Texture texture;
     bool textureEnabled = false;
     // 玻璃使用封闭网格，外部为空气。普通材质保持原有着色流程。
-    bool glass = false;
     double ior = 1.5;
+    double opacity = 1;
+    MaterialType type = MaterialType::Phong; // 未指定 illum 时使用普通 Phong 材质
+    bool recursive() const {
+        return type==MaterialType::Mirror || type==MaterialType::Dielectric;
+    }
 };
+// 组内约定的 MTL 子集。一个 OBJ 的所有 mtllib 路径一起传入，按 newmtl 名称查找。
+// 例：auto lib = gi::loadMtlFiles({"default.mtl","glass.mtl"});
+//     frame.materials[mesh.materialID] = lib.at("Glass"); // 名称取自 OBJ 的 usemtl
+// 文件只在装载模型时读取一次。相同名称在不同 OBJ 中可使用各自独立的库。
+using MtlLibrary = std::map<std::string,Material>;
+using TextureLoader = std::function<Texture(const std::filesystem::path&)>;
+
+MtlLibrary loadMtlFiles(const std::vector<std::filesystem::path>& files,
+                        const TextureLoader& loadTexture = {}) {
+    MtlLibrary library;
+    for (const auto& file : files) {
+        std::ifstream input(file);
+        if (!input) throw std::runtime_error("Cannot open MTL: "+file.u8string());
+        Material* current = nullptr;
+        std::string line;
+        int number = 0;
+        while (std::getline(input,line)) {
+            ++number;
+            if (number==1 && line.compare(0,3,"\xEF\xBB\xBF")==0) line.erase(0,3);
+            line = line.substr(0,line.find('#'));
+            std::istringstream row(line);
+            row.imbue(std::locale::classic());
+            std::string key;
+            if (!(row>>key)) continue;
+            auto error = [&](const std::string& msg) {
+                return std::runtime_error(file.u8string()+":"+std::to_string(number)+" "+key+" "+msg);
+            };
+            auto rest = [&]() {
+                std::string s;
+                std::getline(row>>std::ws,s);
+                s.erase(s.find_last_not_of(" \t\r")+1);
+                if (s.size()>=2 && s.front()=='"' && s.back()=='"') s=s.substr(1,s.size()-2);
+                if (s.empty()) throw error("missing name or path");
+                return s;
+            };
+            if (key=="newmtl") {
+                std::string name=rest();
+                auto entry=library.try_emplace(name);
+                if (!entry.second) throw error("duplicate material: "+name);
+                current=&entry.first->second;
+                continue;
+            }
+            if (!current) throw error("expected newmtl first");
+            auto scalar = [&]() {
+                double x;
+                if (!(row>>x) || !std::isfinite(x)) throw error("expected finite number");
+                return x;
+            };
+            auto color = [&]() {
+                Vec3 c{scalar(),scalar(),scalar()};
+                if (c.x<0 || c.y<0 || c.z<0) throw error("negative RGB");
+                return c;
+            };
+            auto& m=*current;
+            if (key=="Ka") m.ka=color(); // 仅保存，GI 不叠加常量环境光
+            else if (key=="Kd") m.kd=color();
+            else if (key=="Ks") m.ks=color();
+            else if (key=="Ns") {
+                m.shininess=scalar();
+                if (m.shininess<0) throw error("negative exponent");
+            } else if (key=="Ni") {
+                m.ior=scalar();
+                if (m.ior<=0) throw error("IOR must be positive");
+            } else if (key=="d" || key=="Tr") {
+                double value=scalar();
+                if (value<0 || value>1) throw error("expected [0,1]");
+                m.opacity=key=="d" ? value : 1-value; // 不用 d 代替菲涅耳能量比
+            } else if (key=="illum") {
+                int mode;
+                if (!(row>>mode)) throw error("expected illumination model");
+                switch (mode) {
+                case 1: m.type=MaterialType::Diffuse; break;
+                case 2: m.type=MaterialType::Phong; break;
+                case 3: m.type=MaterialType::Mirror; break;
+                case 7: m.type=MaterialType::Dielectric; break;
+                default: throw error("supported values: 1, 2, 3, 7");
+                }
+            } else if (key=="map_Kd") {
+                auto name=rest();
+                if (name.front()=='-') throw error("map options unsupported");
+                auto path=(file.parent_path()/std::filesystem::u8path(name)).lexically_normal();
+                if (!loadTexture) throw error("provide RGB8 texture loader for "+name);
+                m.texture=loadTexture(path);
+                if (m.texture.pixels.empty()) throw error("empty texture: "+name);
+                m.textureEnabled=true;
+                continue;
+            } else continue; // 跳过本项目没有使用的其他 MTL 指令
+            std::string extra;
+            if (row>>extra) throw error("unexpected parameter: "+extra);
+        }
+        if (input.bad()) throw std::runtime_error("Cannot read MTL: "+file.u8string());
+    }
+    return library;
+}
+
 struct LightState {
     Vec3 position{3,3,4}, color{1,1,1};
     double intensity = 1;
@@ -129,6 +233,23 @@ struct FrameSnapshot {
     bool useLightList=false, shadows=true;
     bool hasLightList() const { return useLightList || !lights.empty() || !areaLights.empty(); }
 };
+
+// 组装快照时对每个 OBJ 调用一次。files 是已相对 OBJ 目录解析的 mtllib 路径。
+// names 将 Mesh::materialID 对应到 usemtl 名称；同一帧不同材质须使用不同编号。
+// 示例（左侧正方形 materialID=1，右侧玻璃片 materialID=2）：
+// gi::bindMtlFiles(frame, {dir/"default.mtl", dir/"glass.mtl"}, {{1,"Default"},{2,"Glass"}});
+// auto result = gi::startGI(frame);  // 所有材质准备好以后再启动渲染
+void bindMtlFiles(FrameSnapshot& frame,const std::vector<std::filesystem::path>& files,
+                  const std::map<int,std::string>& names,const TextureLoader& loadTexture = {}) {
+    auto library=loadMtlFiles(files,loadTexture);
+    // 先检查所有名称，以免 usemtl 拼错时只更新了部分快照。
+    for (const auto& entry : names) {
+        if (!library.count(entry.second))
+            throw std::invalid_argument("Unknown usemtl: "+entry.second);
+    }
+    for (const auto& entry : names)
+        frame.materials.insert_or_assign(entry.first,library.at(entry.second));
+}
 
 struct Ray { Vec3 origin, direction; };
 struct HitRecord {
@@ -403,7 +524,7 @@ DirectLight computeDirect(const FrameSnapshot& frame, const BVH& bvh,
         Vec3 incident = color*(1/(kc+kl*r+kq*r*r));
         result.visible=true;
         result.diffuse = result.diffuse+kdEff*incident*cosine;
-        if (includeSpecular) {
+        if (includeSpecular && m.type!=MaterialType::Diffuse) {
             Vec3 R = p.normal*(2*cosine)-L;
             double rv = dot(R,viewDir);
             if (rv>0) result.specular = result.specular+m.ks*incident*std::pow(rv,m.shininess);
@@ -491,7 +612,7 @@ Vec3 computeIndirect(const FrameSnapshot& frame, const BVH& bvh, const SurfacePo
         if (!bvh.intersect(bounce,cfg.epsilon,INF,hit)) continue;
         SurfacePoint q = surfaceAt(frame,bounce,hit);
         // 半球射线若遇到玻璃，继续走镜面路径。false 表示漫反射次数已经用完。
-        if (q.material->glass) {
+        if (q.material->recursive()) {
             sum = sum+traceSurface(frame,bvh,q,D,pixelIndex,depth,false,nullptr).direct;
             continue;
         }
@@ -512,7 +633,7 @@ Vec3 computeIndirect(const FrameSnapshot& frame, const BVH& bvh, const SurfacePo
 Radiance traceSurface(const FrameSnapshot& frame,const BVH& bvh,const SurfacePoint& p,
                       Vec3 I,std::uint32_t pixel,int depth,bool allowDiffuse,BounceLog* log) {
     const auto& cfg = frame.config;
-    if (!p.material->glass || !cfg.enableGI) {
+    if (!p.material->recursive() || !cfg.enableGI) {
         // 预览时用玻璃的基础色显示轮廓，按 F 后才进行精确折射。
         auto light = computeDirect(frame,bvh,p,-I,allowDiffuse);
         Radiance c{light.diffuse+light.specular,{}};
@@ -521,17 +642,26 @@ Radiance traceSurface(const FrameSnapshot& frame,const BVH& bvh,const SurfacePoi
         return c;
     }
     if (depth<=0) return {}; // 截断剩余的内部反射
+    // 理想镜面只发一条反射射线，玻璃则根据 Ni 同时追踪反射和透射。
+    // 两者共用下面的 BVH 求交、递归深度与几何法线偏移逻辑。
+    const bool mirror = p.material->type==MaterialType::Mirror;
     double n1 = p.entering ? 1.0 : p.material->ior;
     double n2 = p.entering ? p.material->ior : 1.0;
     Vec3 G = p.geometricNormal;
-    auto f = computeFresnel(I,p.normal,n1,n2);
+    auto interfaceAt = [&](Vec3 normal) {
+        if (!mirror) return computeFresnel(I,normal,n1,n2);
+        FresnelResult reflection{};
+        reflection.reflected=unit(I-normal*(2*dot(I,normal)));
+        return reflection;
+    };
+    auto f = interfaceAt(p.normal);
     // 掠射时插值法线可能将子射线送到三角面的错误一侧，此时改用面法线。
-    if (dot(f.reflected,G)<=0 || (!f.tir && dot(f.transmitted,G)>=0))
-        f = computeFresnel(I,G,n1,n2);
+    if (dot(f.reflected,G)<=0 || (!mirror && !f.tir && dot(f.transmitted,G)>=0))
+        f = interfaceAt(G);
 
     Radiance total{};
-    auto follow = [&](Vec3 direction,double side,double weight) {
-        if (weight<=0) return;
+    auto follow = [&](Vec3 direction,double side,Vec3 weight) {
+        if (dot(weight,weight)==0) return;
         // 反射留在原介质，折射跨过界面。每次改变方向后都要重新求最近交点。
         Ray child{p.position+G*(side*cfg.epsilon),direction};
         HitRecord hit;
@@ -545,8 +675,13 @@ Radiance traceSurface(const FrameSnapshot& frame,const BVH& bvh,const SurfacePoi
         total.direct = total.direct+c.direct*weight;
         total.indirect = total.indirect+c.indirect*weight;
     };
-    follow(f.reflected,1,f.F);
-    if (!f.tir) follow(f.transmitted,-1,1-f.F);
+    if (mirror) {
+        follow(f.reflected,1,p.material->ks); // 镜面由 Ks 控制三个通道的反射强度
+    } else {
+        follow(f.reflected,1,{f.F,f.F,f.F});
+        double t=1-f.F;
+        if (!f.tir) follow(f.transmitted,-1,{t,t,t});
+    }
     return total;
 }
 
@@ -636,7 +771,7 @@ Result startGI(const FrameSnapshot& frame) {
     for (const auto& l : frame.lights) validate(l);
     for (const Mesh& m : frame.scene.objects) {
         const auto& mat = frame.materials.at(m.materialID);
-        if (mat.glass && (!std::isfinite(mat.ior) || mat.ior<=0))
+        if (mat.type==MaterialType::Dielectric && (!std::isfinite(mat.ior) || mat.ior<=0))
             throw std::invalid_argument("Invalid glass IOR");
         const auto& t = mat.texture;
         if (mat.textureEnabled && !t.pixels.empty() &&
@@ -795,7 +930,7 @@ struct DemoSource {
             m.faces.insert(m.faces.end(),{a,b,south});
         }
         Material& glass = materials[m.materialID];
-        glass.glass=true; glass.ior=1.5;
+        glass.type=MaterialType::Dielectric; glass.ior=1.5;
         glass.baseColor={0.38,0.66,0.85}; // 仅用于未按 F 时的预览
         scene.objects.push_back(std::move(m));
     }
@@ -1022,7 +1157,7 @@ int main(int argc, char** argv) {
             if (!bvh.intersect(ray,cfg.epsilon,gi::INF,hit))
                 throw std::runtime_error("Glass intersection missing");
             auto p = gi::surfaceAt(frame,ray,hit);
-            if (!p.material->glass || p.entering!=entering || gi::dot(ray.direction,p.normal)>-0.999)
+            if (p.material->type!=MaterialType::Dielectric || p.entering!=entering || gi::dot(ray.direction,p.normal)>-0.999)
                 throw std::runtime_error("Glass winding or normal failed");
             ray.origin = p.position+ray.direction*cfg.epsilon;
         }
