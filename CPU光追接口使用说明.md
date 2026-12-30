@@ -1,6 +1,16 @@
 ﻿# CPU 光追接口使用说明
 
-漫游到任意机位，按一次 G，光追模块就用当时屏幕上那一帧生成两张图。相机、挡板、灯光和材质都要取自同一帧。无需切换到预设机位。
+漫游到任意机位，按一次 F，光追模块就用当时屏幕上那一帧生成两张图。相机、挡板、灯光和材质都要取自同一帧。无需切换到预设机位。
+
+## 唐政宇场景联调
+
+打开 [GI_Tang.sln](GI_Tang.sln)，选择 Release x86，按 F5。按 F 计算当前场景，完成后空格切换直接光与 GI，再按 F 返回。G 仍切换光栅着色，9 开关第二点光源，分号开关面光源，/ 移动挡板。图片和日志在 GI_build/Tang/Release。运行 GI_Tang.exe --test 可验证转换和渲染。
+
+[GI_Tang.cpp](GI_Tang.cpp) 独立读取唐政宇的文件内变量，仅编译这一份入口。请勿同时编译 tang/PBL_Lighting.cpp、GI.cpp 或 hez/GIIntegration.cpp。hez 原入口仍监听 G，并沿用单灯接口。
+
+多灯调用直接将快照交给 gi::startGI。填 frame.lights 和 frame.areaLights，任一非空就替代旧的 frame.light。若需要用空数组表示全部关灯，设置 frame.useLightList=true。矩形面光源沿 XZ 平面，halfX、halfZ 为半宽和半深，N 为每轴采样数（1～5），用中心点检测遮挡。点光源颜色已含强度时 intensity 填 1。kd 和 ks 可分别赋 gi::Vec3，旧标量自动复制到三个通道。贴图与 kd 逐通道相乘，uvScale 在复制面角时应用一次。
+
+CPU 端固定逐交点 Phong，使用 BVH 阴影射线，不叠加光栅版的常量环境光，因此阴影边界和亮度可能不同。
 
 ## 1. 贺恩泽 · 接入按键
 
@@ -27,11 +37,11 @@ gi::Result renderCurrentFrame(ExhibitSource& source) {
 }
 ```
 
-以上四个方法需要补上函数体。可参考 [DemoSource 的完整实现](GI.cpp#L700)。在键盘回调中用已连接当前展厅的 `source` 调用，将结果保存在回调结束后仍可访问的 `gi::Result lastGI` 中。
+以上四个方法需要补上函数体。可参考 [DemoSource 的完整实现](GI.cpp#L744)。在键盘回调中用已连接当前展厅的 `source` 调用，将结果保存在回调结束后仍可访问的 `gi::Result lastGI` 中。
 
 ```cpp
-case 'g':
-case 'G':
+case 'f':
+case 'F':
     try {
         lastGI = renderCurrentFrame(source);
     } catch (const std::exception& e) {
@@ -44,7 +54,7 @@ case 'G':
 
 ## 2. 各模块需要返回的数据
 
-数据类型见 [GI.cpp 第 54～110 行](GI.cpp#L54)。所有位置和方向使用同一个世界坐标系。按键时保存数据副本，避免计算中途读取下一帧的状态。
+数据类型见 [GI.cpp 第 54～130 行](GI.cpp#L54)。所有位置和方向使用同一个世界坐标系。按键时保存数据副本，避免计算中途读取下一帧的状态。
 
 ### 陈凯宁 · getCameraState()
 
@@ -80,14 +90,14 @@ mesh.texCoords = {{0,0}, {1,0}, {1,1}, {0,0}, {1,1}, {0,1}};
 
 ### 唐政宇 · getLightState() 和 getMaterial(int id)
 
-- `getLightState()` 返回 `gi::LightState`。当前支持一盏点光源，填世界坐标 `position`、线性 RGB `color`、强度 `intensity`。距离衰减分母为 `kc + kl*r + kq*r*r`，无衰减填 `1, 0, 0`。
+- `getLightState()` 返回 `gi::LightState`。旧版单灯入口，填世界坐标 `position`、线性 RGB `color`、强度 `intensity`。距离衰减分母为 `kc + kl*r + kq*r*r`，无衰减填 `1, 0, 0`。
 - `getMaterial(id)` 返回 `gi::Material`。光追按每个不同的 `mesh.materialID` 查询一次。比如绿墙的 objectID 为 40、materialID 为 140，就会调用 `getMaterial(140)`。请保证每个材质编号都能查到。
 - 纯色材质填线性 RGB `baseColor`、漫反射系数 `kd`、高光系数 `ks` 和高光指数 `shininess`。无高光填 `ks = 0`。当前不叠加常量环境光 `ka`。
 - 贴图材质设 `textureEnabled = true`，填 `texture.width / height / pixels / sRGB`。pixels 为已解码、从上到下排列的 RGB8 字节，共 `宽 × 高 × 3` 字节。普通 sRGB 图片设为 true。采样器会翻转 OBJ 的 V 方向，有效贴图颜色直接替代 baseColor。
 
 ## 3. 王语睿 · 返回结果与联调
 
-`gi::onGIKeyPressed` 内部依次调用 [captureFrame](GI.cpp#L665) 和 [startGI](GI.cpp#L583)。组员无需创建 BVH 或发射射线。
+`gi::onGIKeyPressed` 内部依次调用 [captureFrame](GI.cpp#L709) 和 [startGI](GI.cpp#L623)。组员无需创建 BVH 或发射射线。
 
 | 输出 | 内容 |
 |---|---|
@@ -108,11 +118,11 @@ GI.exe --no-window
 
 ### 独立测试窗口（Windows）
 
-在 VS 中打开 GI_Demo.sln，选 Release x64 后按 F5。启动时蓝球表示玻璃网格的位置。按 G 开始后台计算，首次完成后左图显示含玻璃反射和折射的直接光，右图再加一次漫反射回弹。再次按 G 返回预览。空格切换绿墙和灰墙，首次查看另一种墙色的 GI 时单独计算，之后使用缓存。计算时 G 和空格暂时停用。Esc 关闭窗口，已启动的后台任务会继续完成。
+在 VS 中打开 GI_Demo.sln，选 Release x64 后按 F5。启动时蓝球表示玻璃网格的位置。按 F 开始后台计算，首次完成后左图显示含玻璃反射和折射的直接光，右图再加一次漫反射回弹。再次按 F 返回预览。空格切换绿墙和灰墙，首次查看另一种墙色的 GI 时单独计算，之后使用缓存。计算时 F 和空格暂时停用。Esc 关闭窗口，已启动的后台任务会继续完成。
 
-**接入玻璃材质**　设置 `material.glass = true` 和 `material.ior = 1.5`。玻璃网格需封闭，三角面朝外，平滑法线也朝外。共用现有 BVH，无需提供球心或半径。参考 [经纬球生成](GI.cpp#L726) 和 [递归着色](GI.cpp#L475)。仅在 `cfg.enableGI` 开启时追踪精确菲涅耳反射与折射，`cfg.maxSpecularDepth` 默认 8。支持空气中互不嵌套的玻璃，直线阴影检测将其视作遮挡，不模拟折射焦散。
+**接入玻璃材质**　设置 `material.glass = true` 和 `material.ior = 1.5`。玻璃网格需封闭，三角面朝外，平滑法线也朝外。共用现有 BVH，无需提供球心或半径。参考 [经纬球生成](GI.cpp#L770) 和 [递归着色](GI.cpp#L512)。仅在 `cfg.enableGI` 开启时追踪精确菲涅耳反射与折射，`cfg.maxSpecularDepth` 默认 8。支持空气中互不嵌套的玻璃，直线阴影检测将其视作遮挡，不模拟折射焦散。
 
-[Preview::draw](GI.cpp#L804) 使用 Windows 自带的 OpenGL 兼容接口，CPU 负责计算全部像素。窗口重绘、缩放时直接使用缓存。
+[Preview::draw](GI.cpp#L848) 使用 Windows 自带的 OpenGL 兼容接口，CPU 负责计算全部像素。窗口重绘、缩放时直接使用缓存。
 
 | 函数 | 用途 |
 |---|---|

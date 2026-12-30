@@ -1,4 +1,4 @@
-﻿// 迷你三维展厅：同机位 CPU 光线追踪（C++17）
+// 迷你三维展厅：同机位 CPU 光线追踪（C++17）
 // 阅读顺序：先看文件末尾的 startGI，再按编号回看对应函数。
 // 接入：在主程序的一个 .cpp 中包含本文件，或将接口声明移入公共头文件。
 // 独立演示：在 VS 的 x64 Native Tools 命令提示符中运行
@@ -72,11 +72,20 @@ struct Scene { std::vector<Mesh> objects; };
 struct Texture {
     int width = 0, height = 0;
     std::vector<unsigned char> pixels;  // RGB8，从上到下逐行排列，由组员提供解码结果
+    bool clampV = false; // 唐政宇的采样器在纵向平铺后钳制边界纹素
     bool sRGB = true;
+};
+// 旧接口传入标量时，将其复制到三个通道，保留 hez 的赋值方式。
+struct RgbCoefficient : Vec3 {
+    RgbCoefficient(double gray) : Vec3{gray,gray,gray} {}
+    RgbCoefficient(double r,double g,double b) : Vec3{r,g,b} {}
+    RgbCoefficient(Vec3 v) : Vec3(v) {}
 };
 struct Material {
     Vec3 baseColor{1,1,1};  // 纯色材质采用线性 RGB
-    double ka = 0, kd = 0.7, ks = 0.1, shininess = 32;
+    double ka = 0;
+    RgbCoefficient kd{0.7}, ks{0.1};  // 线性 RGB，逐通道调制漫反射与镜面高光
+    double shininess = 32;
     Texture texture;
     bool textureEnabled = false;
     // 玻璃使用封闭网格，外部为空气。普通材质保持原有着色流程。
@@ -86,7 +95,14 @@ struct Material {
 struct LightState {
     Vec3 position{3,3,4}, color{1,1,1};
     double intensity = 1;
+    bool enabled = true;
     double kc = 1, kl = 0, kq = 0;  // 默认不衰减，与课程实验一致
+};
+struct AreaLightState {
+    Vec3 position{}, color{1,1,1}; // 水平矩形，color 已含总强度
+    double halfX=1, halfZ=1;
+    int N=3;
+    bool enabled=true;
 };
 struct RayTraceConfig {
     int width = 320;  // 输出高度按原画布比例推算，800×600 对应 320×240
@@ -104,9 +120,14 @@ struct RayTraceConfig {
 struct FrameSnapshot {
     CameraState camera;
     Scene scene;
-    LightState light;
+    LightState light; // 兼容旧的单灯快照
     std::map<int,Material> materials; // 用材质编号查找，不要求编号连续
     RayTraceConfig config;
+    // 显式灯组替代旧单灯。空灯组也合法（所有灯关闭）。
+    std::vector<LightState> lights;
+    std::vector<AreaLightState> areaLights;
+    bool useLightList=false, shadows=true;
+    bool hasLightList() const { return useLightList || !lights.empty() || !areaLights.empty(); }
 };
 
 struct Ray { Vec3 origin, direction; };
@@ -299,13 +320,14 @@ double decode(double x) {
 Vec3 textureSample(const Texture& tex, Vec2 uv) {
     // OBJ 的 V 向上，图片行号向下。重复寻址，减 0.5 对齐纹素中心。
     double u = uv.u-std::floor(uv.u), v = 1-uv.v;
-    v -= std::floor(v);
+    if (tex.clampV) v=1-(uv.v-std::floor(uv.v));
+    else v -= std::floor(v);
     double x = u*tex.width-0.5, y = v*tex.height-0.5;
     int x0 = int(std::floor(x)), y0 = int(std::floor(y));
     double tx = x-x0, ty = y-y0;
     auto read = [&](int i,int j) {
         i = (i+tex.width)%tex.width;
-        j = (j+tex.height)%tex.height;
+        j = tex.clampV ? std::clamp(j,0,tex.height-1) : (j+tex.height)%tex.height;
         const auto* p = tex.pixels.data()+3*(size_t(j)*tex.width+i);
         Vec3 c{p[0]/255.0,p[1]/255.0,p[2]/255.0};
         return tex.sRGB ? Vec3{decode(c.x),decode(c.y),decode(c.z)} : c;
@@ -366,26 +388,41 @@ bool shadowTest(const BVH& bvh, const SurfacePoint& p, Vec3 light, double eps) {
 
 DirectLight computeDirect(const FrameSnapshot& frame, const BVH& bvh,
                           const SurfacePoint& p, Vec3 viewDir, bool includeSpecular) {
-    const LightState& light = frame.light;
     const Material& m = *p.material;
-    Vec3 toLight = light.position-p.position;
-    double r = std::sqrt(dot(toLight,toLight));
-    if (r<=frame.config.epsilon) return {};
-    Vec3 L = toLight*(1/r);
-    double cosine = dot(p.normal,L);
-    if (cosine<=0 || dot(p.geometricNormal,L)<=0 ||
-        shadowTest(bvh,p,light.position,frame.config.epsilon)) return {};
-
-    double attenuation = light.kc+light.kl*r+light.kq*r*r;
-    Vec3 incident = light.color*(light.intensity/attenuation);
     DirectLight result{};
-    result.visible = true;
-    // 课程 Lambert 模型：漫反射 = 材质色 × 光色 × kd × max(N·L,0)。
-    result.diffuse = p.albedo*incident*(m.kd*cosine);
-    if (includeSpecular && m.ks>0) {
-        Vec3 R = p.normal*(2*cosine)-L;
-        double rv = std::max(0.0,dot(R,viewDir));
-        if (rv>0) result.specular = incident*(m.ks*std::pow(rv,m.shininess));
+    const Vec3 kdEff = p.albedo*m.kd;
+    // 每个可见采样点累加一份 Phong 贡献，遮挡只影响当前灯。
+    auto add = [&](Vec3 pos,Vec3 color,double kc,double kl,double kq,bool testShadow) {
+        Vec3 d = pos-p.position;
+        double r = std::sqrt(dot(d,d));
+        if (r<=frame.config.epsilon) return;
+        Vec3 L = d*(1/r);
+        double cosine = dot(p.normal,L);
+        if (cosine<=0 || dot(p.geometricNormal,L)<=0) return;
+        if (testShadow && frame.shadows && shadowTest(bvh,p,pos,frame.config.epsilon)) return;
+        Vec3 incident = color*(1/(kc+kl*r+kq*r*r));
+        result.visible=true;
+        result.diffuse = result.diffuse+kdEff*incident*cosine;
+        if (includeSpecular) {
+            Vec3 R = p.normal*(2*cosine)-L;
+            double rv = dot(R,viewDir);
+            if (rv>0) result.specular = result.specular+m.ks*incident*std::pow(rv,m.shininess);
+        }
+    };
+    auto point = [&](const LightState& l) {
+        if (l.enabled) add(l.position,l.color*l.intensity,l.kc,l.kl,l.kq,true);
+    };
+    if (!frame.hasLightList()) point(frame.light);
+    for (const auto& l : frame.lights) point(l);
+    for (const auto& a : frame.areaLights) {
+        // 与实验二一致：矩形中心测试一次遮挡，N×N 个格心均分总强度，无距离衰减。
+        if (!a.enabled || (frame.shadows && shadowTest(bvh,p,a.position,frame.config.epsilon))) continue;
+        int n = std::clamp(a.N,1,5);
+        Vec3 color = a.color*(1.0/(n*n));
+        for (int j=0;j<n;++j) for (int i=0;i<n;++i) {
+            Vec3 offset{((2*i+1.0)/n-1)*a.halfX,0,((2*j+1.0)/n-1)*a.halfZ};
+            add(a.position+offset,color,1,0,0,false);
+        }
     }
     return result;
 }
@@ -443,7 +480,7 @@ Radiance traceSurface(const FrameSnapshot&,const BVH&,const SurfacePoint&,Vec3,
 Vec3 computeIndirect(const FrameSnapshot& frame, const BVH& bvh, const SurfacePoint& p,
                      std::uint32_t pixelIndex, int depth, BounceLog* log) {
     const auto& cfg = frame.config;
-    if (!cfg.enableGI || cfg.maxBounces==0 || p.material->kd==0) return {};
+    if (!cfg.enableGI || cfg.maxBounces==0 || dot(p.material->kd,p.material->kd)==0) return {};
     Vec3 sum{};
     Vec3 origin = p.position+p.geometricNormal*cfg.epsilon;
     for (int s=0; s<cfg.samples; ++s) {
@@ -467,7 +504,7 @@ Vec3 computeIndirect(const FrameSnapshot& frame, const BVH& bvh, const SurfacePo
     }
     // 余弦采样 pdf=cosθ/π，抵消 Lambert 积分中的 cosθ/π。
     // 未命中或被挡住的样本也计入分母，避免暗处被错误提亮。
-    return p.albedo*sum*(p.material->kd/cfg.samples);
+    return p.albedo*p.material->kd*sum*(1.0/cfg.samples);
 }
 
 // 对已经求交的表面着色。玻璃和普通模型共用 BVH，算法不需要球心、半径或焦点。
@@ -476,7 +513,7 @@ Radiance traceSurface(const FrameSnapshot& frame,const BVH& bvh,const SurfacePoi
                       Vec3 I,std::uint32_t pixel,int depth,bool allowDiffuse,BounceLog* log) {
     const auto& cfg = frame.config;
     if (!p.material->glass || !cfg.enableGI) {
-        // 预览时用玻璃的基础色显示轮廓，按 G 后才进行精确折射。
+        // 预览时用玻璃的基础色显示轮廓，按 F 后才进行精确折射。
         auto light = computeDirect(frame,bvh,p,-I,allowDiffuse);
         Radiance c{light.diffuse+light.specular,{}};
         if (allowDiffuse)
@@ -560,10 +597,13 @@ void saveResults(const FrameSnapshot& frame,const Result& result) {
     std::ofstream log(cfg.prefix+"_P.txt");
     log.exceptions(std::ios::badbit | std::ios::failbit);
     log << std::setprecision(12) << "eye=" << frame.camera.eye << " center=" << frame.camera.center
-        << " light=" << frame.light.position << " seed=" << cfg.seed << " samples=" << cfg.samples
+        << " seed=" << cfg.seed << " samples=" << cfg.samples
         << " GI=" << (cfg.enableGI && cfg.maxBounces==1) << '\n'
         << "pixel=(" << result.x << ", " << result.y << ") object=" << result.objectID
         << " face=" << result.face << '\n';
+    if (!frame.hasLightList()) log << "light=" << frame.light.position << '\n';
+    for (const auto& l : frame.lights) if (l.enabled) log << "point=" << l.position << " color=" << l.color*l.intensity << '\n';
+    for (const auto& a : frame.areaLights) if (a.enabled) log << "area=" << a.position << " color=" << a.color << " N=" << a.N << '\n';
     if (result.face<0) { log << "No surface at probe pixel.\n"; return; }
     size_t i = size_t(result.y)*result.width+result.x;
     log << "P=" << result.P << " N=" << result.normal << '\n'
@@ -582,14 +622,18 @@ void saveResults(const FrameSnapshot& frame,const Result& result) {
 // 主入口：在同一组交点上同时生成关闭、开启回弹的图，保证机位和直接光完全一致。
 Result startGI(const FrameSnapshot& frame) {
     const auto& cfg = frame.config;
-    const auto& l = frame.light;
+
     if (cfg.maxSpecularDepth<1 || cfg.maxSpecularDepth>64)
         throw std::invalid_argument("Glass depth must be in [1,64]");
     if (cfg.epsilon<=0 || cfg.maxBounces<0 || cfg.maxBounces>1 ||
         (cfg.enableGI && cfg.maxBounces && cfg.samples<=0))
         throw std::invalid_argument("Only zero or one bounce supported; check samples/epsilon");
-    if (l.intensity<0 || l.kc<0 || l.kl<0 || l.kq<0 || l.kc+l.kl+l.kq<=0)
-        throw std::invalid_argument("Invalid light attenuation");
+    auto validate = [](const LightState& l) {
+        if (l.enabled && (l.intensity<0 || l.kc<0 || l.kl<0 || l.kq<0 || l.kc+l.kl+l.kq<=0))
+            throw std::invalid_argument("Invalid light attenuation");
+    };
+    if (!frame.hasLightList()) validate(frame.light);
+    for (const auto& l : frame.lights) validate(l);
     for (const Mesh& m : frame.scene.objects) {
         const auto& mat = frame.materials.at(m.materialID);
         if (mat.glass && (!std::isfinite(mat.ior) || mat.ior<=0))
@@ -659,7 +703,7 @@ Result startGI(const FrameSnapshot& frame) {
 }
 
 // 组员接口适配层。让 Source 提供下列四个方法，在同一帧内采集，渲染期间不再读全局变量。
-// 示例：在 GLUT keyboard 的 switch 内写 case 'g': gi::onGIKeyPressed(source); break;
+// 示例：在 GLUT keyboard 的 switch 内写 case 'f': gi::onGIKeyPressed(source); break;
 // 大网格可先在主线程 captureFrame，然后把快照移动给工作线程调用 startGI。
 template<class Source>
 FrameSnapshot captureFrame(Source& source, RayTraceConfig config = {}) {
@@ -752,7 +796,7 @@ struct DemoSource {
         }
         Material& glass = materials[m.materialID];
         glass.glass=true; glass.ior=1.5;
-        glass.baseColor={0.38,0.66,0.85}; // 仅用于未按 G 时的预览
+        glass.baseColor={0.38,0.66,0.85}; // 仅用于未按 F 时的预览
         scene.objects.push_back(std::move(m));
     }
 
@@ -846,8 +890,8 @@ struct Viewer {
     void refresh(HWND window) {
         std::wstring title = useGray ? L"灰墙" : L"绿墙";
         if (pending>=0) title += L"  |  正在离线计算 GI 和精确菲涅耳…";
-        else if (showGI) title += L"  |  左：玻璃直接光    右：玻璃 + 一次回弹    G 返回预览";
-        else title += L"  |  预览（蓝色为玻璃网格）    G 开启 GI 和精确菲涅耳";
+        else if (showGI) title += L"  |  左：玻璃直接光    右：玻璃 + 一次回弹    F 返回预览";
+        else title += L"  |  预览（蓝色为玻璃网格）    F 开启 GI 和精确菲涅耳";
         title += L"    空格切换墙色    Esc 退出";
         SetWindowTextW(window,title.c_str());
         InvalidateRect(window,nullptr,FALSE);
@@ -880,11 +924,11 @@ LRESULT CALLBACK previewProc(HWND window, UINT msg, WPARAM key, LPARAM data) {
         EndPaint(window,&ps);
         return 0;
     }
-    if (view && (msg==WM_TIMER || (msg==WM_KEYDOWN && (key=='G' || key==VK_SPACE)))) {
+    if (view && (msg==WM_TIMER || (msg==WM_KEYDOWN && (key=='F' || key==VK_SPACE)))) {
         try {
             if (msg==WM_TIMER) view->poll(window);
             else if (view->pending<0 && !(data & (1L<<30))) {
-                if (key=='G') view->showGI = !view->showGI;
+                if (key=='F') view->showGI = !view->showGI;
                 else view->useGray = !view->useGray;
                 view->request(window);
             }
