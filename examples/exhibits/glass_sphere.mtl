@@ -1,0 +1,8 @@
+newmtl ClearGlass
+Ka 0 0 0
+Kd 0.38 0.66 0.85
+Ks 1 1 1
+Ns 256
+Ni 1.5
+d 0.1
+illum 7
