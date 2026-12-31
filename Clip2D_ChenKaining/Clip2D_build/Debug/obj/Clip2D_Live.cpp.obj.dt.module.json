@@ -1,0 +1,14 @@
+{
+    "version": 1,
+    "revision": 0,
+    "rules": [
+        {
+            "primary-output": "C:\\Users\\Lenovo\\Desktop\\CG_PBL--main\\CG_PBL--main\\Clip2D_ChenKaining\\Clip2D_build\\Debug\\obj\\Clip2D_Live.obj",
+            "outputs": [
+                "C:\\Users\\Lenovo\\Desktop\\CG_PBL--main\\CG_PBL--main\\Clip2D_ChenKaining\\Clip2D_build\\Debug\\obj\\Clip2D_Live.cpp.obj.dt.module.json",
+                "C:\\Users\\Lenovo\\Desktop\\CG_PBL--main\\CG_PBL--main\\Clip2D_ChenKaining\\Clip2D_build\\Debug\\obj\\Clip2D_Live.cpp.obj.dt.d.json"
+            ],
+            "requires": []
+        }
+    ]
+}

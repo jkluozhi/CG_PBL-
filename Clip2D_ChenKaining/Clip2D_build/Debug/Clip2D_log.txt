@@ -1,0 +1,42 @@
+========== 陈凯宁 · 二维裁剪 / 实验一交点日志 ==========
+分工：负责模块「二维裁剪」，复用课程代码「二维裁剪」；与蒋征昂核对相机矩阵，与王语睿核对 E 点机位。
+算法：Cohen-Sutherland 线段裁剪、Liang-Barsky 参数化裁剪、Sutherland-Hodgman 多边形裁剪、近平面半空间裁剪（属性同步插值）。
+
+[E（推进前）] 相机状态 / gi::CameraState 对齐字段
+eye=(0.600000,3.400000,8.600000) center=(0.000000,1.000000,0.000000) up=(0.000000,1.000000,0.000000) 
+f(前)=(-0.067049,-0.268194,-0.961029) r(右)=(0.997575,0.000000,-0.069598) u(上)=(-0.018666,0.963365,-0.267544) 
+perspective=true  d=-0.100000  winX=0.055228  winY=0.041421
+nearDist=0.100000  farDist=1000.000000  width=800  height=600  aspect=1.333333  fovYDeg=45.000000  focal=724.264069
+viewportX=0  viewportY=0  viewportW=800  viewportH=600  (左上角原点；GL 左下角换算 viewportY=height-glY-viewportH=0)
+矩阵核对 gluPerspective: d=-near=-0.100000  winY=near*tan(fovY/2)=0.041421  winX=winY*aspect=0.055228  focal=0.5*H/tan(fovY/2)=724.264069  near*0.5*H/focal=0.041421
+getCameraState(): perspective=true d=-0.100000 winX=0.055228 winY=0.041421 nearDist=0.100000 farDist=1000.000000 width=800 height=600 viewport=(0,0,800,600)
+推进距离 step=0.000000（E→F 方向，仅平移相机）
+地面两个三角形经 近平面+Sutherland-Hodgman 后顶点数: 6, 4
+A world=(-1.0000,0.0000,3.0000) view=(xv,yv,w)(-1.2064,-1.7473,6.4009) screen=(263.4988,497.7111) uv=(1.5238,3.4286)
+B world=(0.0000,0.0000,-2.8000) view=(xv,yv,w)(0.1949,-0.2142,11.9078) screen=(411.8528,313.0308) uv=(2.0000,0.6667)
+A、B 同在近平面一侧：无裁剪交点 C，AB 全段保留。
+AB 的二维窗口裁剪: Liang-Barsky 可见 t=[0.000000,1.000000]
+
+[F（推进后）] 相机状态 / gi::CameraState 对齐字段
+eye=(-0.006789,0.972843,-0.097311) center=(0.000000,1.000000,0.000000) up=(0.000000,1.000000,0.000000) 
+f(前)=(-0.067049,-0.268194,-0.961029) r(右)=(0.997575,0.000000,-0.069598) u(上)=(-0.018666,0.963365,-0.267544) 
+perspective=true  d=-0.100000  winX=0.055228  winY=0.041421
+nearDist=0.100000  farDist=1000.000000  width=800  height=600  aspect=1.333333  fovYDeg=45.000000  focal=724.264069
+viewportX=0  viewportY=0  viewportW=800  viewportH=600  (左上角原点；GL 左下角换算 viewportY=height-glY-viewportH=0)
+矩阵核对 gluPerspective: d=-near=-0.100000  winY=near*tan(fovY/2)=0.041421  winX=winY*aspect=0.055228  focal=0.5*H/tan(fovY/2)=724.264069  near*0.5*H/focal=0.041421
+getCameraState(): perspective=true d=-0.100000 winX=0.055228 winY=0.041421 nearDist=0.100000 farDist=1000.000000 width=800 height=600 viewport=(0,0,800,600)
+推进距离 step=9.050000（E→F 方向，仅平移相机）
+地面两个三角形经 近平面+Sutherland-Hodgman 后顶点数: 0, 4
+A world=(-1.0000,0.0000,3.0000) view=(xv,yv,w)(-1.2064,-1.7473,-2.6491) screen=(729.8215,-177.7200) uv=(1.5238,3.4286)
+B world=(0.0000,0.0000,-2.8000) view=(xv,yv,w)(0.1949,-0.2142,2.8578) screen=(449.3877,354.2960) uv=(2.0000,0.6667)
+C（近平面与 AB 的交点）t=0.499209 world=(-0.5008,0.0000,0.1046) view=(xv,yv,w)(-0.5069,-0.9820,0.1000) screen=(-3270.9786,7412.2710) uv=(1.7615,2.0498)
+C_uv_按边上比例插值 = uvA + t*(uvB-uvA) = (1.7615,2.0498)
+C_uv_由世界坐标反算 = (1.7615,2.0498)
+C_uv_误差 = 0.0000000000
+保留段 CB 的二维窗口裁剪: Liang-Barsky 可见 t=[0.965188,1.000000]  Cohen-Sutherland 可见 t=[0.965188,1.000000]
+  屏幕保留段: (319.8734,600.0000) -> (449.3877,354.2960)
+CB 段 9 个采样点的 UV 插值 / 世界反算 最大误差 = 0.0000000000  => 纹理坐标连续，不发生跳变
+C 点纹理采样 (线性RGB) = (0.3000,0.3300,0.3600)
+
+预计变化：A 端被裁去，保留 CB；CB 段纹理坐标按 C 在边上的比例线性插值，不发生跳变。
+验收：出现裁剪交点 C，UV 最大误差=0.0000000000，纹理连续。

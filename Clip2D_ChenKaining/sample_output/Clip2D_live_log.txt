@@ -1,0 +1,15 @@
+========== 陈凯宁 · 二维裁剪 / 实时窗口保存帧 ==========
+[LIVE step=9.05] 相机状态 / gi::CameraState 对齐字段
+eye=(-0.006789,0.972843,-0.097311) center=(0.000000,1.000000,0.000000) up=(0.000000,1.000000,0.000000) 
+f(前)=(-0.067049,-0.268194,-0.961029) r(右)=(0.997575,0.000000,-0.069598) u(上)=(-0.018666,0.963365,-0.267544) 
+perspective=true  d=-0.100000  winX=0.055228  winY=0.041421
+nearDist=0.100000  farDist=1000.000000  width=800  height=600  aspect=1.333333  fovYDeg=45.000000  focal=724.264069
+viewportX=0  viewportY=0  viewportW=800  viewportH=600  (左上角原点；GL 左下角换算 viewportY=height-glY-viewportH=0)
+矩阵核对 gluPerspective: d=-near=-0.100000  winY=near*tan(fovY/2)=0.041421  winX=winY*aspect=0.055228  focal=0.5*H/tan(fovY/2)=724.264069  near*0.5*H/focal=0.041421
+getCameraState(): perspective=true d=-0.100000 winX=0.055228 winY=0.041421 nearDist=0.100000 farDist=1000.000000 width=800 height=600 viewport=(0,0,800,600)
+CLIP WINDOW (2D) x=[200.000000,620.000000] y=[260.000000,520.000000] = 420.000000x260.000000 < VIEW 800x600 | SH polygon 3/5 verts outside -> clipped, 5 verts left
+A world=(-1.000,0.000,3.000) view_w=-2.649 screen=(729.821,-177.720) uv=(1.524,3.429)
+B world=(0.000,0.000,-2.800) view_w=2.858 screen=(449.388,354.296) uv=(2.000,0.667)
+C t=0.499 world=(-0.501,0.000,0.105) screen=(-3270.979,7412.271) uv=(1.762,2.050) uv_lerp=(1.762,2.050) err=0.0000000000 tex=(0.300,0.330,0.360)
+CB window clip t=[0.976522,1.000000] visible=1 | UV maxErr=0.0000000000
+verdict: A clipped, CB kept, texture CONTINUOUS
